@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  LaunchAgent template: starts tinyasr-server at login and keeps it running.
+
+  1. Replace every /path/to/... below with an absolute path (launchd does not expand ~).
+  2. cp examples/com.tinyasr.server.plist ~/Library/LaunchAgents/
+  3. launchctl load -w ~/Library/LaunchAgents/com.tinyasr.server.plist
+
+  Stop and remove: launchctl unload -w ~/Library/LaunchAgents/com.tinyasr.server.plist
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.tinyasr.server</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/path/to/tinyasr-server</string>
+        <string>--bind</string>
+        <string>127.0.0.1</string>
+        <string>--port</string>
+        <string>8765</string>
+        <string>--model</string>
+        <string>/path/to/en-ru-uk.tzf.gz</string>
+        <string>--vad</string>
+        <string>/path/to/silero_vad.onnx</string>
+        <string>--threads</string>
+        <string>4</string>
+        <string>--lang</string>
+        <string>ru</string>
+        <string>--final-ellipsis</string>
+        <string>period</string>
+        <string>--log</string>
+        <string>/path/to/logs/server.log</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+    <key>StandardOutPath</key>
+    <string>/path/to/logs/launchd.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>/path/to/logs/launchd.err.log</string>
+</dict>
+</plist>

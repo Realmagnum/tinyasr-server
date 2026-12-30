@@ -1,0 +1,4 @@
+# Tuned for the machine that builds it. Delete this file (or override RUSTFLAGS)
+# if the binary has to run on a different CPU than the one it was built on.
+[build]
+rustflags = ["-C", "target-cpu=native"]

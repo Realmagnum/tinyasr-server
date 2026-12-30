@@ -1,0 +1,322 @@
+--- a/include/tinyasr.h
++++ b/include/tinyasr.h
+@@ -147,9 +147,12 @@
+ const char *tinyasr_session_lang(const tinyasr_session *s); /* the model's code for the session's language (valid while the models are loaded) */
+ /* Context biasing from raw text (any may be NULL/empty): chat/contact title (highest priority), chat description/bio,
+  * media caption. Common 1-piece words are filtered out automatically using the model's BPE vocabulary.
+- * score <= 0 uses the default (1.5). Passing all NULL/empty clears biasing. */
++ * score <= 0 uses the default (1.3). Passing all NULL/empty clears biasing. */
+ void tinyasr_session_set_context(tinyasr_session *s, const char *title, const char *description,
+                                  const char *caption, float score);
++/* Context biasing from an explicit list: UTF-8 text, one phrase per line. score <= 0 uses the default (1.3).
++ * NULL or empty text clears biasing. */
++void tinyasr_session_set_phrases(tinyasr_session *s, const char *phrases, float score);
+ void tinyasr_session_free(tinyasr_session *s);
+ 
+ /* A recorded file, fed in chunks (16 kHz mono float; lang (exactly one), beam and err as for sessions): only the full-context pass,
+@@ -160,6 +163,7 @@
+ tinyasr_file *tinyasr_file_new(const tinyasr_models *m, const char *lang, uint32_t beam, char *err, size_t err_len);
+ void tinyasr_file_set_context(tinyasr_file *f, const char *title, const char *description,
+                               const char *caption, float score);
++void tinyasr_file_set_phrases(tinyasr_file *f, const char *phrases, float score); /* as tinyasr_session_set_phrases */
+ void tinyasr_file_push(tinyasr_file *f, const float *pcm, size_t n);
+ void tinyasr_file_finish(tinyasr_file *f);
+ const char *tinyasr_file_lang(const tinyasr_file *f);
+--- a/src/context.rs
++++ b/src/context.rs
+@@ -19,6 +19,10 @@
+ /// Maximum number of extracted phrases kept in a context graph.
+ const MAX_PHRASES: usize = 32;
+ 
++/// Maximum number of explicit phrases ([`ContextGraph::from_phrases`]); the rest are ignored. The graph indexes its nodes
++/// with u16, and a phrase takes up to three case variants.
++const MAX_EXPLICIT_PHRASES: usize = 2000;
++
+ #[derive(Clone, Debug)]
+ struct Node {
+     edges: Vec<(u32, u16)>, // sorted by token id
+@@ -53,7 +57,7 @@
+         let score = if score > 0.0 && score.is_finite() { score } else { DEFAULT_CONTEXT_SCORE };
+         let bpe = BpeEncoder::new(pieces, allowed_ids);
+         let mut seqs: Vec<Vec<u32>> = Vec::new();
+-        for &raw in phrases.iter().take(MAX_PHRASES * 2) {
++        for &raw in phrases.iter().take(MAX_EXPLICIT_PHRASES) {
+             let trimmed = raw.trim();
+             if trimmed.is_empty() {
+                 continue;
+--- a/src/ffi.rs
++++ b/src/ffi.rs
+@@ -468,7 +468,7 @@
+ /// Set context biasing for a live session's full-context re-decodes from raw text (any may be NULL/empty):
+ /// `title` (highest priority: chat/contact/channel name), `description` (chat description / user bio),
+ /// `caption` (media caption). Common 1-piece words are automatically filtered out using the model's BPE vocabulary.
+-/// `score <= 0` uses the default (`1.5`). Passing all NULL/empty clears biasing.
++/// `score <= 0` uses the default (`1.3`). Passing all NULL/empty clears biasing.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn tinyasr_session_set_context(
+     s: *mut CSession,
+@@ -486,6 +486,18 @@
+     s.s.set_context(&sources, score);
+ }
+ 
++/// Set context biasing for a live session from an explicit list: `phrases` is UTF-8 text, one phrase per line.
++/// `score <= 0` uses the default (`1.3`). NULL or empty text clears biasing.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn tinyasr_session_set_phrases(s: *mut CSession, phrases: *const c_char, score: f32) {
++    // SAFETY: s is null or came from tinyasr_session_new; phrases is null or NUL-terminated UTF-8.
++    let Some(s) = (unsafe { s.as_mut() }) else {
++        return;
++    };
++    let list: Vec<&str> = unsafe { text(phrases) }.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
++    s.s.set_context_phrases(&list, score);
++}
++
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn tinyasr_session_free(s: *mut CSession) {
+     if !s.is_null() {
+@@ -516,7 +528,7 @@
+ /// Set context biasing for a file transcription from raw text (any may be NULL/empty):
+ /// `title` (highest priority: chat/contact/channel name), `description` (chat description / user bio),
+ /// `caption` (video caption). Common 1-piece words are automatically filtered out using the model's BPE vocabulary.
+-/// `score <= 0` uses the default (`1.5`). Passing all NULL/empty clears biasing.
++/// `score <= 0` uses the default (`1.3`). Passing all NULL/empty clears biasing.
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn tinyasr_file_set_context(
+     f: *mut CFile,
+@@ -532,6 +544,18 @@
+     let (t, d, c) = unsafe { (text(title), text(description), text(caption)) };
+     let sources = [(t, 2.0f32), (c, 1.3f32), (d, 1.0f32)];
+     f.f.set_context(&sources, score);
++}
++
++/// Set context biasing for a file transcription from an explicit list: `phrases` is UTF-8 text, one phrase per line.
++/// `score <= 0` uses the default (`1.3`). NULL or empty text clears biasing.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn tinyasr_file_set_phrases(f: *mut CFile, phrases: *const c_char, score: f32) {
++    // SAFETY: f is null or came from tinyasr_file_new; phrases is null or NUL-terminated UTF-8.
++    let Some(f) = (unsafe { f.as_mut() }) else {
++        return;
++    };
++    let list: Vec<&str> = unsafe { text(phrases) }.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
++    f.f.set_context_phrases(&list, score);
+ }
+ 
+ /// Append `n` samples (16 kHz mono float) to the file transcription.
+--- a/src/file.rs
++++ b/src/file.rs
+@@ -28,6 +28,7 @@
+ pub struct Transcription<'m> {
+     m: &'m Models,
+     audio: Vec<f32>, // sliding window from `base_frame * FR` onward (may end with a partial frame before `finish`)
++    strong: Vec<u8>, // high-confidence 32 ms VAD chunks ending in each frame, aligned with vf
+     vf: Vec<bool>,   // speech flags per frame from `base_frame` onward (as far as needed; see `heard_to`)
+     base_frame: usize,
+     total_samples: usize, // total samples pushed so far (excluding final zero-padding)
+@@ -57,7 +58,7 @@
+     pub fn new(m: &'m Models, lang: &str, beam: usize) -> Result<Transcription<'m>, String> {
+         let lang = m.one_lang(lang)?;
+         Ok(Transcription {
+-            m, audio: Vec::new(), vf: Vec::new(), base_frame: 0, total_samples: 0, audio_eof: false,
++            m, audio: Vec::new(), vf: Vec::new(), strong: Vec::new(), base_frame: 0, total_samples: 0, audio_eof: false,
+             vad: VadState::new(), vad_in: false, vad_done: 0,
+             lang, beam: beam.max(1), open0: 0, ctx: 0, eou_tried_to: 0, ended: true, last_end: 0.0,
+             para: crate::tinypar::ParaState::new(), pending: alloc::collections::VecDeque::new(),
+@@ -141,6 +142,7 @@
+             if drop_f > 0 {
+                 self.audio.drain(..drop_f * FR as usize);
+                 self.vf.drain(..drop_f);
++                self.strong.drain(..drop_f);
+                 self.base_frame += drop_f;
+             }
+         }
+@@ -155,16 +157,19 @@
+         let base_samp = self.base_frame * FR as usize;
+         for f in self.base_frame + self.vf.len()..to {
+             let end = (f + 1) * FR as usize;
++            let mut strong = 0u8;
+             while self.vad_done + CHUNK <= end {
+                 let off = self.vad_done.saturating_sub(base_samp);
+                 let Some(chunk) = self.audio.get(off..off + CHUNK) else {
+                     break;
+                 };
+                 let p = self.m.vad.chunk(&mut self.vad, chunk);
++                strong += u8::from(p >= 0.90);
+                 self.vad_in = p > vad_on || (self.vad_in && p > vad_off);
+                 self.vad_done += CHUNK;
+             }
+             self.vf.push(self.vad_in);
++            self.strong.push(strong);
+         }
+     }
+ 
+@@ -332,11 +337,14 @@
+             let last = !end && self.audio_eof && b >= n; // the audio ends inside the sentence
+             let a = self.open0.saturating_sub(self.ctx).max(self.base_frame);
+             let cg = self.ctx_graph.as_ref();
++            // Only this piece counts. Left context and future lookahead must not license a rescue.
++            let speech = self.strong[self.open0 - self.base_frame..b - self.base_frame]
++                .iter().map(|&v| v as usize).sum::<usize>() >= 4;
+             let (tk, map) = match pre {
+-                Some((map, (enc, te))) => (self.m.asr.search(&enc, te, self.lang, self.beam, false, cg), map),
++                Some((map, (enc, te))) => (self.m.asr.search(&enc, te, self.lang, self.beam, false, cg, speech), map),
+                 None => {
+                     let (x, map) = compress(self.audio_slice(a, b), self.vf_slice(a, b), a as i64);
+-                    (self.m.asr.full(&x, self.lang, self.beam, false, cg), map)
++                    (self.m.asr.full(&x, self.lang, self.beam, false, cg, speech), map)
+                 }
+             };
+             let tk: Vec<Token> = if map.is_empty() {
+--- a/src/model.rs
++++ b/src/model.rs
+@@ -2217,6 +2217,7 @@
+         lang: usize,
+         beam: usize,
+         ctx: Option<&crate::context::ContextGraph>,
++        speech: bool,
+     ) -> Vec<Token> {
+         let ep = self.joiner.enc.apply(enc, t);
+         let mut ihc = IhCache::default();
+@@ -2350,7 +2351,32 @@
+                 h.logp += cg.finalize(h.ctx);
+             }
+         }
+-        Model::best(&done)
++        let best = Model::best(&done);
++        if best.iter().any(|t| t.id != crate::text::EOU_TOKEN) {
++            return best;
++        }
++        // When the best path is blank/EOU, keep the short-speech rescue only with supporting
++        // evidence. Four confident Silero chunks cover 128 ms. With weaker VAD evidence, accept
++        // a close beam competitor or a sequence with strong unbiased lexical probabilities.
++        let best_score = done.iter().map(|h| h.logp).fold(f32::NEG_INFINITY, f32::max);
++        done.retain(|h| h.toks.iter().any(|t| t.id != crate::text::EOU_TOKEN));
++        if done.is_empty() {
++            return if speech { self.greedy(enc, t, lang, &mut Decoding::new(self, lang), 0) } else { best };
++        }
++        let alt = done.iter().max_by(|a, b| a.logp.total_cmp(&b.logp)).unwrap();
++        let mut count = 0;
++        let mut logp = 0.0;
++        for tok in &alt.toks {
++            if tok.id != crate::text::EOU_TOKEN {
++                count += 1;
++                logp += tok.logp;
++            }
++        }
++        if speech || best_score - alt.logp <= 1.0 || (count >= 2 && logp >= -0.90 * count as f32) {
++            alt.toks.clone()
++        } else {
++            best
++        }
+     }
+ 
+     fn start_beam(&self, lang: usize) -> Vec<Hyp> {
+@@ -2407,9 +2433,9 @@
+     /// this thread alone (the encoder still on all): its steps are small, and the other threads sleep through it
+     /// instead of spinning between them (live re-decodes on a phone: ~10% fewer cycles, words ~7 ms later). The same
+     /// results either way.
+-    pub fn full(&self, audio: &[f32], lang: usize, beam: usize, serial_dec: bool, ctx: Option<&crate::context::ContextGraph>) -> Vec<Token> {
++    pub fn full(&self, audio: &[f32], lang: usize, beam: usize, serial_dec: bool, ctx: Option<&crate::context::ContextGraph>, speech: bool) -> Vec<Token> {
+         match self.encode_audio(audio, lang) {
+-            Some((enc, te)) => self.search(&enc, te, lang, beam, serial_dec, ctx),
++            Some((enc, te)) => self.search(&enc, te, lang, beam, serial_dec, ctx, speech),
+             None => Vec::new(),
+         }
+     }
+@@ -2425,11 +2451,11 @@
+     }
+ 
+     /// The decoding of an encoder output (`te` frames): beam search, or greedy for `beam` 1.
+-    pub fn search(&self, enc: &[f32], te: usize, lang: usize, beam: usize, serial_dec: bool, ctx: Option<&crate::context::ContextGraph>) -> Vec<Token> {
++    pub fn search(&self, enc: &[f32], te: usize, lang: usize, beam: usize, serial_dec: bool, ctx: Option<&crate::context::ContextGraph>, speech: bool) -> Vec<Token> {
+         let search = || {
+             if beam > 1 {
+                 if let Some(dur) = &self.dur {
+-                    return self.beam_tdt(dur, enc, te, lang, beam, ctx);
++                    return self.beam_tdt(dur, enc, te, lang, beam, ctx, speech);
+                 }
+                 let mut hyps = self.start_beam(lang);
+                 self.beam_rnnt(enc, te, lang, &mut hyps, 0, beam, ctx);
+--- a/src/session.rs
++++ b/src/session.rs
+@@ -54,6 +54,7 @@
+     stoks: Vec<Token>,
+     pending: Vec<f32>, // input not making a whole frame yet
+     aud: Vec<f32>,     // kept audio, whole frames
++    strong: Vec<u8>, // high-confidence VAD chunk counts, aligned with vf
+     vf: Vec<bool>,     // their voiced flags
+     last_end: f64,     // end of the last committed word (s)
+     aud0: i64,         // sample of aud[0]
+@@ -107,6 +108,7 @@
+             pending: Vec::new(),
+             aud: Vec::new(),
+             vf: Vec::new(),
++            strong: Vec::new(),
+             last_end: 0.0,
+             aud0: 0,
+             pos: 0,
+@@ -269,6 +271,7 @@
+         let k = k.min(self.aud.len() / FR as usize);
+         self.aud.drain(..k * FR as usize);
+         self.vf.drain(..k.min(self.vf.len()));
++        self.strong.drain(..k.min(self.strong.len()));
+         self.aud0 += k as i64 * FR;
+         // stream tokens before that too, up to a word start (the words after it come out the same)
+         let first = |t: &Token| t.frame as i64 * FR >= keep;
+@@ -363,7 +366,10 @@
+         // the search on this thread: other threads sleep through its small steps (fewer cycles, a few ms later);
+         // in low_cpu mode, mid-sentence live refreshes use greedy (beam 1), while sentence-end / finish use opt.beam
+         let beam = if self.opt.low_cpu && !final_pass { 1 } else { self.opt.beam };
+-        let tk = self.m.asr.full(&x, self.lang, beam, true, self.ctx_graph.as_ref());
++        let start = ((self.open0 - self.aud0).max(0) / FR) as usize;
++        let end = ((self.pos - self.aud0).max(0) / FR) as usize;
++        let speech = self.strong.iter().take(end).skip(start).map(|&v| v as usize).sum::<usize>() >= 4;
++        let tk = self.m.asr.full(&x, self.lang, beam, true, self.ctx_graph.as_ref(), speech);
+         let secs = match (t0, self.now()) {
+             (Some(a), Some(b)) => b - a,
+             _ => x.len() as f64 / SR as f64 * self.opt.decode_rtf as f64,
+@@ -539,9 +545,11 @@
+         // Silero, 32 ms chunks; speech from p > vad_on until p <= vad_off
+         let (vad_on, vad_off) = (self.m.asr.vad_on, self.m.asr.vad_off);
+         self.vbuf.extend_from_slice(&f);
++        let mut strong = 0u8;
+         while self.vbuf.len() >= CHUNK {
+             let p = self.m.vad.chunk(&mut self.vst, &self.vbuf[..CHUNK]);
+             self.vbuf.drain(..CHUNK);
++            strong += u8::from(p >= 0.90);
+             self.v_on = p > vad_on || (self.v_on && p > vad_off);
+         }
+         let voiced = self.v_on;
+@@ -600,6 +608,7 @@
+         }
+         self.quiet = if voiced { 0 } else { self.quiet + 1 };
+         self.vf.push(voiced);
++        self.strong.push(strong);
+         if voiced {
+             self.full_dirty = true;
+         }
+--- a/src/kernels.rs
++++ b/src/kernels.rs
+@@ -1829,20 +1829,20 @@
+         #[allow(unsafe_code)]
+         if path == Path::Mmla && (p1 - p0 == 1 || p1 - p0 == 2) && (2 * p1) <= m && g % 16 == 0 && k % g == 0 {
+             let pairs = p1 - p0;
+-            let o0 = (2 * p0 - r0) * stride - c0;
+             assert!(act.q.len() >= pairs * 2 * k && act.s.len() >= pairs * ng * 4);
+             while jp + 2 <= jp1 && (jp + 2) * 8 <= n {
+                 let j0 = jp * 8;
++                let o0 = (2 * p0 - r0) * stride + (j0 - c0);
+                 let w0 = &self.w[jp * pb..(jp + 1) * pb];
+                 let w1 = &self.w[(jp + 1) * pb..(jp + 2) * pb];
+                 let sw0 = &self.s[jp * ng * 8..(jp + 1) * ng * 8];
+                 let sw1 = &self.s[(jp + 1) * ng * 8..(jp + 2) * ng * 8];
+-                assert!(o0 + j0 + (2 * pairs - 1) * stride + 16 <= out.len());
++                assert!(o0 + (2 * pairs - 1) * stride + 16 <= out.len());
+                 assert!(w0.len() >= k * if self.int4 { 4 } else { 8 } && w1.len() >= k * if self.int4 { 4 } else { 8 });
+                 assert!(sw0.len() >= ng * 8 && sw1.len() >= ng * 8);
+                 // SAFETY: all slices and bounds are asserted above; i8mm is enabled on Path::Mmla.
+                 unsafe {
+-                    let op = out[o0 + j0..].as_mut_ptr();
++                    let op = out[o0..].as_mut_ptr();
+                     let bp = bias[j0..].as_ptr();
+                     for pp in 0..pairs {
+                         let qa = act.q.as_ptr().add(pp * 2 * k);

@@ -1,0 +1,26 @@
+[package]
+name = "tinyasr-server"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Fast local OpenAI-compatible speech-to-text server powered by TinyASR"
+repository = "https://github.com/alesha-pro/tinyasr-server"
+readme = "README.md"
+
+[workspace]
+members = ["crates/tinyasr"]
+
+[dependencies]
+# TinyASR engine, vendored with patches/tinyasr-engine-v2.patch applied.
+tinyasr = { path = "crates/tinyasr" }
+tiny_http = "0.12"
+flate2 = "1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+# unwind (not abort): a panic inside one request must not take the server down
+panic = "unwind"
+strip = true
