@@ -24,6 +24,28 @@ const LONG: usize = 75;
 /// Maximum left context frames a subsequent piece may request (4 s).
 const MAX_CTX: usize = (4 * SR / FR) as usize;
 
+/// Cached result of the most recent rejected EOU probe (`p <= 0.5`) within the current open piece.
+///
+/// Invalidated as soon as any voiced frame appears at or after `b`, or when the piece advances.
+/// If the recording reaches EOF (`last`) with no further voiced speech, the already-encoded output
+/// (`encoded`, matching the no-tail convention used by `share` when `p > 0.5`) can be decoded
+/// directly without a second encoder pass, and `p` itself is bit-exact for the final closing check
+/// whenever `from`, `b`, and raw-audio identity match with `quiet >= PAD`.
+struct EouCache {
+    from: usize,
+    b: usize,
+    exact_raw: bool,
+    p: Option<f32>,
+    encoded: Option<(Vec<i64>, (Vec<f32>, usize))>,
+}
+
+impl EouCache {
+    #[inline]
+    fn matches_final_eou(&self, from: usize, b: usize, quiet: usize) -> bool {
+        quiet >= PAD as usize && self.exact_raw && self.from == from && self.b == b
+    }
+}
+
 /// Recognition of a recording fed in chunks; pull decoded pieces with [`Self::next`] (or `Iterator`).
 pub struct Transcription<'m> {
     m: &'m Models,
@@ -41,6 +63,7 @@ pub struct Transcription<'m> {
     open0: usize,        // global frame where the next piece starts
     ctx: usize,          // frames of left context for it
     eou_tried_to: usize, // global frame up to which EOU was already checked for the current `open0`
+    eou_cache: Option<EouCache>,
     ended: bool,
     last_end: f64, // end of the last word given out (s)
     para: crate::tinypar::ParaState,
@@ -60,7 +83,7 @@ impl<'m> Transcription<'m> {
         Ok(Transcription {
             m, audio: Vec::new(), vf: Vec::new(), strong: Vec::new(), base_frame: 0, total_samples: 0, audio_eof: false,
             vad: VadState::new(), vad_in: false, vad_done: 0,
-            lang, beam: beam.max(1), open0: 0, ctx: 0, eou_tried_to: 0, ended: true, last_end: 0.0,
+            lang, beam: beam.max(1), open0: 0, ctx: 0, eou_tried_to: 0, eou_cache: None, ended: true, last_end: 0.0,
             para: crate::tinypar::ParaState::new(), pending: alloc::collections::VecDeque::new(),
             ctx_graph: None, eof: false,
         })
@@ -280,6 +303,7 @@ impl Transcription<'_> {
                     // Discard pure silence behind `open0` so long silent stretches don't grow the buffer.
                     self.open0 = n;
                     self.eou_tried_to = 0;
+                    self.eou_cache = None;
                     self.drain_old();
                 }
                 return None;
@@ -292,7 +316,12 @@ impl Transcription<'_> {
             let mut pre = None; // the frame map and encoder output the head read
             let mut heard = None; // and where its audio stops (s)
             while b < n && b < cap_end && quiet < LONG {
-                quiet = if self.vf_at(b) { 0 } else { quiet + 1 };
+                let voiced = self.vf_at(b);
+                if voiced && self.eou_cache.as_ref().is_some_and(|c| b >= c.b) {
+                    // More speech arrived after the rejected EOU probe, so its encoder output can no longer be reused.
+                    self.eou_cache = None;
+                }
+                quiet = if voiced { 0 } else { quiet + 1 };
                 b += 1;
                 // 0.24 s into a pause: has the speaker finished? (the turn so far, <= 30 s; ended at 0.48 s of silence)
                 if quiet == 6 && self.m.asr.has_head() {
@@ -306,16 +335,33 @@ impl Transcription<'_> {
                             // the turn as a decoding hears it (long silences cut), up to this point of the pause
                             let (mut x, map) = compress(self.audio_slice(self.open0, b), self.vf_slice(self.open0, b), self.open0 as i64);
                             x.truncate(map.len() * FR as usize);
+                            let exact_raw = map.len() == b - self.open0 && x.len() == (b - self.open0) * FR as usize;
                             let e = self.m.asr.encode_audio(&x, self.lang);
                             let p = e.as_ref().and_then(|(enc, te)| self.m.asr.head_on(enc, *te, self.lang).1);
                             if p.is_some_and(|p| p > 0.5) {
                                 pre = e.map(|e| (map, e));
                                 heard = Some((b as i64 * FR) as f64 / SR as f64);
+                                self.eou_cache = None;
+                            } else {
+                                // Keep the rejected probe's encoder output in case only silence remains until EOF.
+                                self.eou_cache = Some(EouCache {
+                                    from: self.open0,
+                                    b,
+                                    exact_raw,
+                                    p,
+                                    encoded: e.map(|e| (map, e)),
+                                });
                             }
                             p
                         } else {
                             let from = self.open0.max(b.saturating_sub(750));
-                            self.m.eou(self.audio_slice(from, b), self.lang)
+                            let p = self.m.eou(self.audio_slice(from, b), self.lang);
+                            if p.is_some_and(|p| p > 0.5) {
+                                self.eou_cache = None;
+                            } else {
+                                self.eou_cache = Some(EouCache { from, b, exact_raw: true, p, encoded: None });
+                            }
+                            p
                         };
                         if p.is_some_and(|p| p > 0.5) {
                             b = (b + 6).min(n);
@@ -340,6 +386,17 @@ impl Transcription<'_> {
             // Only this piece counts. Left context and future lookahead must not license a rescue.
             let speech = self.strong[self.open0 - self.base_frame..b - self.base_frame]
                 .iter().map(|&v| v as usize).sum::<usize>() >= 4;
+            let mut cached_eou = self.eou_cache.take();
+            if pre.is_none() && last && self.ctx == 0 {
+                if let Some(c) = cached_eou.as_mut().filter(|c| c.from == a) {
+                    if let Some((map, e)) = c.encoded.take() {
+                        // No voiced speech followed the rejected EOU probe before EOF: decode from its encoder
+                        // output directly instead of re-encoding the same speech with trailing silence padding.
+                        pre = Some((map, e));
+                        heard = Some((c.b as i64 * FR) as f64 / SR as f64);
+                    }
+                }
+            }
             let (tk, map) = match pre {
                 Some((map, (enc, te))) => (self.m.asr.search(&enc, te, self.lang, self.beam, false, cg, speech), map),
                 None => {
@@ -371,9 +428,14 @@ impl Transcription<'_> {
                     // live, on the turn with at least 0.24 s of silence after it) gives a full stop if the speaker had
                     // finished, "..." if not
                     let from = self.open0.max(b.saturating_sub(750));
-                    let mut turn = self.audio_slice(from, b).to_vec();
-                    turn.resize(turn.len() + (PAD as usize - quiet.min(PAD as usize)) * FR as usize, 0.0);
-                    if let (Some(p), Some(w)) = (self.m.eou(&turn, self.lang), ws.last_mut()) {
+                    let p = if let Some(c) = cached_eou.as_ref().filter(|c| c.matches_final_eou(from, b, quiet)) {
+                        c.p
+                    } else {
+                        let mut turn = self.audio_slice(from, b).to_vec();
+                        turn.resize(turn.len() + (PAD as usize - quiet.min(PAD as usize)) * FR as usize, 0.0);
+                        self.m.eou(&turn, self.lang)
+                    };
+                    if let (Some(p), Some(w)) = (p, ws.last_mut()) {
                         w.w = close(&w.w, p > 0.5, &self.m.asr.langs[self.lang]);
                     }
                 }
@@ -390,6 +452,7 @@ impl Transcription<'_> {
                 self.open0 = next;
                 self.ctx = ctx;
                 self.eou_tried_to = 0;
+                self.eou_cache = None;
                 self.drain_old();
                 continue;
             }
@@ -401,6 +464,7 @@ impl Transcription<'_> {
             self.open0 = next;
             self.ctx = ctx;
             self.eou_tried_to = 0;
+            self.eou_cache = None;
             self.drain_old();
             self.ended = ended;
             return Some(out);
@@ -411,4 +475,26 @@ impl Transcription<'_> {
 /// Frame halfway between word j and j + 1.
 fn cut(ws: &[W], j: usize) -> usize {
     ((ws[j].te + ws[j + 1].t) / 2.0 / 0.04 + 0.5) as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EouCache;
+    use crate::session::PAD;
+
+    #[test]
+    fn eou_cache_final_match_requires_exact_span_and_pad() {
+        let exact = EouCache { from: 0, b: 77, exact_raw: true, p: Some(0.42), encoded: None };
+        assert!(exact.matches_final_eou(0, 77, PAD as usize));
+        assert!(exact.matches_final_eou(0, 77, PAD as usize + 2));
+        // Extra frames after the EOU probe change the turn audio, so final EOU must re-run.
+        assert!(!exact.matches_final_eou(0, 78, PAD as usize + 1));
+        // Different start frame (e.g. 30 s sliding window) must re-run.
+        assert!(!exact.matches_final_eou(10, 77, PAD as usize));
+        // Fewer than PAD quiet frames would append trailing zeros to `turn`, so must re-run.
+        assert!(!exact.matches_final_eou(0, 77, PAD as usize - 1));
+        // If `compress` dropped silence frames, Call 1 audio differs from raw `audio_slice(from, b)`.
+        let compressed = EouCache { exact_raw: false, ..exact };
+        assert!(!compressed.matches_final_eou(0, 77, PAD as usize));
+    }
 }

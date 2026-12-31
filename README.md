@@ -2,7 +2,7 @@
 
 Fast local speech-to-text server with an OpenAI-compatible API (`POST /v1/audio/transcriptions`) and live streaming (`POST` / WebSocket `/v1/audio/stream`), powered by [TinyASR](https://github.com/dkaraush/tinyasr) in pure Rust. Built for instant macOS dictation in [Hex](https://github.com/anomalyco/hex), and works with any OpenAI Whisper API client or live PCM stream.
 
-- **~40 ms per utterance** on Apple Silicon (3 s clip, 4 threads)
+- **~25-30 ms per utterance** on Apple Silicon (3 s clip, 4 threads)
 - **36-46x real-time on CPU** (independent 4-vCPU Linux VPS test, no GPU): RTF 0.022-0.028 for files, RTF 0.33-0.44 (2-3x real-time) for live 320 ms streaming, RTF 0.04 even with 2,000 hotwords
 - **~100-200 MB RAM**, 0% CPU when idle
 - **Configurable hotwords**: default 2,000 terms per request via `prompt`, configurable up to 10,000 with `--max-hotwords`
@@ -208,6 +208,7 @@ The build uses `-C target-cpu=native` (see `.cargo/config.toml`). Delete that fi
 
 - **Hotword cap raised from 64 to 10,000 terms** (`u32` Aho-Corasick state graph + fast deduplication), plus a C API to pass an explicit phrase list.
 - **No more empty answers on short utterances.** Quiet one- or two-word clips are recovered when there is real evidence of speech, without hallucinating text on background noise.
+- **EOF encoder reuse (`file.rs`).** When an end-of-turn probe at a trailing pause does not trigger a cut and no more voiced speech follows before EOF, decoding reuses that already-computed encoder pass instead of running a second full pass, and reuses the exact EOU score for the final closing check when the turn audio matches. Cuts median file-transcription latency by ~30% on Apple Silicon.
 - **ARM index-overflow fix** in the `i8mm` matmul kernel (`kernels.rs`) that showed up with multi-threaded decoding.
 
 The patch applies cleanly on top of [`dkaraush/tinyasr`](https://github.com/dkaraush/tinyasr), so you can use it without this server.
