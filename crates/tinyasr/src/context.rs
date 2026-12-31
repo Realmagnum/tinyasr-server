@@ -7,7 +7,7 @@
 //! 3. Compiles the top phrases into a compact Aho-Corasick automaton over BPE token IDs with exact partial-match
 //!    refund on failure fallback (Icefall / Sherpa-ONNX ContextGraph semantics).
 
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeSet, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -19,14 +19,13 @@ pub const DEFAULT_CONTEXT_SCORE: f32 = 1.3;
 /// Maximum number of extracted phrases kept in a context graph.
 const MAX_PHRASES: usize = 32;
 
-/// Maximum number of explicit phrases ([`ContextGraph::from_phrases`]); the rest are ignored. The graph indexes its nodes
-/// with u16, and a phrase takes up to three case variants.
-const MAX_EXPLICIT_PHRASES: usize = 2000;
+/// Maximum number of explicit phrases ([`ContextGraph::from_phrases`]); the rest are ignored.
+pub const MAX_EXPLICIT_PHRASES: usize = 10_000;
 
 #[derive(Clone, Debug)]
 struct Node {
-    edges: Vec<(u32, u16)>, // sorted by token id
-    fail: u16,
+    edges: Vec<(u32, u32)>, // sorted by token id
+    fail: u32,
     pending: f32, // uncommitted bonus along current partial prefix (0 at root and at complete-match nodes)
     output: f32,  // bonus committed when entering this node (non-zero at complete-match nodes)
 }
@@ -36,7 +35,7 @@ struct Node {
 pub struct ContextGraph {
     nodes: Vec<Node>,
     /// Fast O(1) root transition table indexed by token id (`0` = no root edge).
-    root: Vec<u16>,
+    root: Vec<u32>,
 }
 
 impl ContextGraph {
@@ -57,6 +56,7 @@ impl ContextGraph {
         let score = if score > 0.0 && score.is_finite() { score } else { DEFAULT_CONTEXT_SCORE };
         let bpe = BpeEncoder::new(pieces, allowed_ids);
         let mut seqs: Vec<Vec<u32>> = Vec::new();
+        let mut seen: BTreeSet<Vec<u32>> = BTreeSet::new();
         for &raw in phrases.iter().take(MAX_EXPLICIT_PHRASES) {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
@@ -75,7 +75,7 @@ impl ContextGraph {
             }
             for v in variants {
                 if let Some(ids) = bpe.encode_phrase(&v) {
-                    if ids.len() >= 2 && ids.len() <= 12 && !seqs.contains(&ids) {
+                    if ids.len() >= 2 && ids.len() <= 12 && seen.insert(ids.clone()) {
                         seqs.push(ids);
                     }
                 }
@@ -98,21 +98,25 @@ impl ContextGraph {
                 continue;
             }
             let mut cur = 0usize;
+            let mut full = true;
             for &tok in seq {
                 if let Some(&(_, next)) = nodes[cur].edges.iter().find(|&&(t, _)| t == tok) {
                     cur = next as usize;
                 } else {
-                    if nodes.len() >= u16::MAX as usize {
+                    if nodes.len() >= u32::MAX as usize {
+                        full = false;
                         break;
                     }
-                    let next = nodes.len() as u16;
+                    let next = nodes.len() as u32;
                     nodes[cur].edges.push((tok, next));
                     nodes.push(Node { edges: Vec::new(), fail: 0, pending: 0.0, output: 0.0 });
                     is_end.push(false);
                     cur = next as usize;
                 }
             }
-            is_end[cur] = true;
+            if full {
+                is_end[cur] = true;
+            }
         }
 
         for n in &mut nodes {
@@ -156,7 +160,7 @@ impl ContextGraph {
         }
 
         // 3. Build O(1) root transition lookup table.
-        let mut root = vec![0u16; vocab_size.max(1)];
+        let mut root = vec![0u32; vocab_size.max(1)];
         for &(tok, child) in &nodes[0].edges {
             if (tok as usize) < root.len() {
                 root[tok as usize] = child;
@@ -168,7 +172,7 @@ impl ContextGraph {
 
     /// Advance from `state` on emitted non-blank `token_id`, returning `(next_state, logp_delta)`.
     #[inline]
-    pub fn step(&self, state: u16, token_id: u32) -> (u16, f32) {
+    pub fn step(&self, state: u32, token_id: u32) -> (u32, f32) {
         if state == 0 {
             let next = self.root.get(token_id as usize).copied().unwrap_or(0);
             if next == 0 {
@@ -207,19 +211,19 @@ impl ContextGraph {
 
     /// Score delta only (used in inner beam loop before creating a surviving hypothesis).
     #[inline]
-    pub fn delta(&self, state: u16, token_id: u32) -> f32 {
+    pub fn delta(&self, state: u32, token_id: u32) -> f32 {
         self.step(state, token_id).1
     }
 
     /// Score adjustment at end of utterance: refunds any uncommitted partial prefix bonus.
     #[inline]
-    pub fn finalize(&self, state: u16) -> f32 {
+    pub fn finalize(&self, state: u32) -> f32 {
         -self.nodes.get(state as usize).map_or(0.0, |n| n.pending)
     }
 }
 
 #[inline]
-fn find_edge(edges: &[(u32, u16)], tok: u32) -> Option<u16> {
+fn find_edge(edges: &[(u32, u32)], tok: u32) -> Option<u32> {
     if edges.len() <= 8 {
         edges.iter().find(|&&(t, _)| t == tok).map(|&(_, n)| n)
     } else {
@@ -578,10 +582,35 @@ mod tests {
         }
         if let Some(cg) = ContextGraph::from_phrases(&pieces, &allowed, &["добрый"], 1.5) {
             // Out-of-bounds state and token IDs must never panic.
-            let _ = cg.step(u16::MAX, u32::MAX);
-            let _ = cg.delta(u16::MAX, u32::MAX);
-            let _ = cg.finalize(u16::MAX);
+            let _ = cg.step(u32::MAX, u32::MAX);
+            let _ = cg.delta(u32::MAX, u32::MAX);
+            let _ = cg.finalize(u32::MAX);
         }
+    }
+
+    #[test]
+    fn explicit_phrases_accept_above_2000() {
+        let mut pieces: Vec<String> = vec!["<blk>".into(), "▁p".into()];
+        for d in '0'..='9' {
+            pieces.push(d.to_string());
+        }
+        let allowed: Vec<u32> = (1..pieces.len() as u32).collect();
+        let owned: Vec<String> = (0..2500).map(|i| format!("p{i:04}")).collect();
+        let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let cg = ContextGraph::from_phrases(&pieces, &allowed, &refs, 1.3).expect("context graph built");
+        // Verify phrase #2499 (past the old 2000 cap) is present and receives full match bonus.
+        let bpe = BpeEncoder::new(&pieces, &allowed);
+        let ids = bpe.encode_phrase("p2499").unwrap();
+        let mut state = 0u32;
+        let mut total = 0.0f32;
+        for &tok in &ids {
+            let (next, d) = cg.step(state, tok);
+            state = next;
+            total += d;
+        }
+        total += cg.finalize(state);
+        let expected = 1.3 * ids.len() as f32;
+        assert!((total - expected).abs() < 1e-4, "expected {expected}, got {total}");
     }
 
     #[test]

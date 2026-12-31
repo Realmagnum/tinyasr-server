@@ -1310,7 +1310,7 @@ pub struct Hyp {
     logp: f32,
     toks: Vec<Token>,
     pending: bool, // TDT beam: the last token is not yet in `dec` (advanced only if the hypothesis survives pruning)
-    ctx: u16,      // Aho-Corasick context biasing state (0 when unused)
+    ctx: u32,      // Aho-Corasick context biasing state (0 when unused)
 }
 
 struct DecConv2 {
