@@ -38,6 +38,17 @@ pub struct ContextGraph {
     root: Vec<u32>,
 }
 
+/// Shared immutable context graph: `Arc` with std/atomics, `Rc` in the bare `no_std` build.
+#[cfg(feature = "std")]
+pub type SharedContextGraph = alloc::sync::Arc<ContextGraph>;
+#[cfg(not(feature = "std"))]
+pub type SharedContextGraph = alloc::rc::Rc<ContextGraph>;
+
+#[inline]
+pub fn shared(graph: ContextGraph) -> SharedContextGraph {
+    SharedContextGraph::new(graph)
+}
+
 impl ContextGraph {
     /// Build a context graph from raw prioritized text sources `(text, weight)` using `pieces` and `allowed_ids`.
     /// Returns `None` if no biasable phrases are extracted.

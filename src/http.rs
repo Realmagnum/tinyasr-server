@@ -8,7 +8,7 @@ use std::time::Instant;
 use tiny_http::{Header, Method, Request, Response, StatusCode};
 use tinyasr::{Event, Options, Session, Word};
 
-use crate::{App, Ellipsis, ItnMode, audio, close_ellipsis, itn, join_words, parse_hotwords, pick_lang, transcribe, ws};
+use crate::{App, Ellipsis, ItnMode, audio, close_ellipsis, context_graph_for, itn, join_words, parse_hotwords, pick_lang, transcribe, ws};
 
 const MAX_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_STREAM_CHUNK_MS: usize = 320;
@@ -562,9 +562,9 @@ impl<'a> LiveSession<'a> {
                 lang = resolve_lang(&lang, &self.app.cfg.lang, self.models, self.app.lid.as_ref(), &self.prefix).0;
             }
             let mut session = Session::new(self.models, &lang, Options { beam: self.app.cfg.beam, ..Default::default() })?;
+            let session_lang = session.lang().to_string();
             if !self.params.hotwords.is_empty() {
-                let phrases: Vec<_> = self.params.hotwords.iter().map(String::as_str).collect();
-                session.set_context_phrases(&phrases, self.app.cfg.hotword_score);
+                session.set_context_graph(context_graph_for(self.app, self.models, &session_lang, &self.params.hotwords)?);
             }
             for chunk in self.prefix.chunks(audio::RATE as usize * self.params.chunk_ms / 1000) {
                 events.extend(session.push(chunk));

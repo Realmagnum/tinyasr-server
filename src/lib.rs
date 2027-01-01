@@ -16,14 +16,14 @@ pub mod ws;
 
 pub use http::request_lang;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tinyasr::{Models, Transcription, Word};
+use tinyasr::{Models, SharedContextGraph, Transcription, Word};
 
 pub use itn::ItnMode;
 
@@ -37,6 +37,8 @@ pub const MAX_HOTWORDS_LIMIT: usize = tinyasr::MAX_EXPLICIT_PHRASES;
 /// A vocabulary entry longer than this is prose, not a term, and is skipped.
 const MAX_HOTWORD_WORDS: usize = 8;
 const MAX_HOTWORD_CHARS: usize = 96;
+/// Number of compiled hotword context graphs kept in RAM. Canonical vocabulary is stable from request to request.
+const CONTEXT_CACHE_CAPACITY: usize = 8;
 const LOG_ROTATE_BYTES: u64 = 10 * 1024 * 1024;
 /// Transcriptions in the server at once: one being recognized and two waiting, the same queue Hex keeps for remote
 /// dictation (two waiting jobs plus one active). More are refused with 503 instead of piling their uploads up in
@@ -270,6 +272,8 @@ pub struct App {
     pub cfg: Config,
     pub models: Mutex<Models>,
     pub lid: Option<tinyasr::lid::Model>,
+    /// Compiled hotword graphs keyed by language, score and normalized phrase list.
+    pub context_cache: Mutex<ContextCache>,
     pub langs: Vec<String>,
     pub log: Mutex<Logger>,
     pub started_unix: u64,
@@ -409,15 +413,77 @@ pub struct Recognized {
     pub ellipsis_closed: bool,
 }
 
+/// Small bounded cache of immutable hotword context graphs. The graph is built outside the model's decoder and can
+/// be shared by all subsequent transcriptions with the same language, score and normalized phrase list.
+#[derive(Default)]
+pub struct ContextCache {
+    entries: HashMap<String, SharedContextGraph>,
+    order: VecDeque<String>,
+    hits: u64,
+    misses: u64,
+}
+
+impl ContextCache {
+    fn lookup(&mut self, key: &str) -> Option<SharedContextGraph> {
+        let graph = self.entries.get(key).cloned()?;
+        self.hits += 1;
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key.to_owned());
+        Some(graph)
+    }
+
+    fn store(&mut self, key: String, graph: SharedContextGraph) -> SharedContextGraph {
+        while self.entries.len() >= CONTEXT_CACHE_CAPACITY {
+            let Some(old) = self.order.pop_front() else { break };
+            self.entries.remove(&old);
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, graph.clone());
+        graph
+    }
+
+    /// (hits, misses, stored graphs).
+    pub fn stats(&self) -> (u64, u64, usize) {
+        (self.hits, self.misses, self.entries.len())
+    }
+}
+
+/// Return a shared graph for this request, building it at most once for a stable prompt. Terms are already parsed
+/// and capped by [`parse_hotwords`]; newline cannot occur inside a term, so it separates the list unambiguously.
+fn context_cache_key(lang: &str, score: f32, hotwords: &[String]) -> String {
+    format!("{lang}\x1f{}\x1f{}", score.to_bits(), hotwords.join("\n"))
+}
+
+pub fn context_graph_for(app: &App, models: &Models, lang: &str, hotwords: &[String]) -> Result<Option<SharedContextGraph>, String> {
+    if hotwords.is_empty() {
+        return Ok(None);
+    }
+    let key = context_cache_key(lang, app.cfg.hotword_score, hotwords);
+    {
+        let mut cache = app.context_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(graph) = cache.lookup(&key) {
+            return Ok(Some(graph));
+        }
+        cache.misses += 1;
+    }
+    let phrases: Vec<&str> = hotwords.iter().map(String::as_str).collect();
+    let Some(graph) = models.build_context_graph(lang, &phrases, app.cfg.hotword_score)? else {
+        return Ok(None);
+    };
+    let mut cache = app.context_cache.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(Some(cache.store(key, graph)))
+}
+
 /// One whole-clip recognition on the hot model. The caller holds the lock on `models`: requests are recognized one at
 /// a time (the model's thread pool is shared).
 pub fn transcribe(app: &App, models: &Models, lang: &str, pcm: &[f32], hotwords: &[String], itn_mode: ItnMode) -> Result<Recognized, String> {
     let mut t = Transcription::new(models, lang, app.cfg.beam)?;
-    if !hotwords.is_empty() {
-        let phrases: Vec<&str> = hotwords.iter().map(String::as_str).collect();
-        t.set_context_phrases(&phrases, app.cfg.hotword_score);
-    }
     let lang = t.lang().to_string();
+    if !hotwords.is_empty() {
+        t.set_context_graph(context_graph_for(app, models, &lang, hotwords)?);
+    }
     let mut words = Vec::new();
     // Fed in 30 s pieces, taking the words out as they come: the engine then keeps only a sliding window of a long
     // recording instead of a second copy of all of it (a dictation clip is one piece either way).
@@ -479,6 +545,17 @@ mod tests {
         let raised = parse_hotwords(&many, 2500);
         assert_eq!(raised.len(), 2500);
         assert_eq!(raised[2499], "term2499");
+    }
+
+    #[test]
+    fn context_cache_key_is_exact_and_complete() {
+        let words = vec!["Alpha".to_string(), "Beta".to_string()];
+        let key = context_cache_key("ru", 1.3, &words);
+        assert_eq!(key, context_cache_key("ru", 1.3, &words.clone()));
+        assert_ne!(key, context_cache_key("en", 1.3, &words));
+        assert_ne!(key, context_cache_key("ru", 1.4, &words));
+        assert_ne!(key, context_cache_key("ru", 1.3, &words[..1].to_vec()));
+        assert_ne!(key, context_cache_key("ru", 1.3, &vec!["Alpha".to_string(), "Gamma".to_string()]));
     }
 
     #[test]
