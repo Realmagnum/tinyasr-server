@@ -39,6 +39,9 @@ const MAX_HOTWORD_WORDS: usize = 8;
 const MAX_HOTWORD_CHARS: usize = 96;
 /// Number of compiled hotword context graphs kept in RAM. Canonical vocabulary is stable from request to request.
 const CONTEXT_CACHE_CAPACITY: usize = 8;
+/// Hard byte budget for cached graphs. An individual graph larger than this is still used for its request but not
+/// retained; cache pressure is measured from the graph's tables, not from the number of terms.
+const CONTEXT_CACHE_BYTE_LIMIT: usize = 64 * 1024 * 1024;
 const LOG_ROTATE_BYTES: u64 = 10 * 1024 * 1024;
 /// Transcriptions in the server at once: one being recognized and two waiting, the same queue Hex keeps for remote
 /// dictation (two waiting jobs plus one active). More are refused with 503 instead of piling their uploads up in
@@ -414,18 +417,45 @@ pub struct Recognized {
 }
 
 /// Small bounded cache of immutable hotword context graphs. The graph is built outside the model's decoder and can
-/// be shared by all subsequent transcriptions with the same language, score and normalized phrase list.
-#[derive(Default)]
+/// be shared by all subsequent transcriptions with the same language, score and normalized phrase list. Both the
+/// number of entries and their approximate heap bytes are bounded, because an individual 10,000-term graph is much
+/// larger than a typical 222-term vocabulary graph.
 pub struct ContextCache {
-    entries: HashMap<String, SharedContextGraph>,
+    entries: HashMap<String, (SharedContextGraph, usize)>,
     order: VecDeque<String>,
+    bytes: usize,
+    entry_limit: usize,
+    byte_limit: usize,
     hits: u64,
     misses: u64,
+    evictions: u64,
+    oversized: u64,
+}
+
+impl Default for ContextCache {
+    fn default() -> Self {
+        Self::new(CONTEXT_CACHE_CAPACITY, CONTEXT_CACHE_BYTE_LIMIT)
+    }
 }
 
 impl ContextCache {
+    fn new(entry_limit: usize, byte_limit: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            bytes: 0,
+            entry_limit,
+            byte_limit,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+            oversized: 0,
+        }
+    }
+
     fn lookup(&mut self, key: &str) -> Option<SharedContextGraph> {
-        let graph = self.entries.get(key).cloned()?;
+        let (graph, _) = self.entries.get(key)?;
+        let graph = graph.clone();
         self.hits += 1;
         if let Some(pos) = self.order.iter().position(|k| k == key) {
             self.order.remove(pos);
@@ -435,18 +465,32 @@ impl ContextCache {
     }
 
     fn store(&mut self, key: String, graph: SharedContextGraph) -> SharedContextGraph {
-        while self.entries.len() >= CONTEXT_CACHE_CAPACITY {
+        let size = graph.approx_bytes();
+        if self.entry_limit == 0 || size > self.byte_limit {
+            self.oversized += 1;
+            return graph;
+        }
+        while self.entries.len() >= self.entry_limit || self.bytes.saturating_add(size) > self.byte_limit {
             let Some(old) = self.order.pop_front() else { break };
-            self.entries.remove(&old);
+            if let Some((_, old_size)) = self.entries.remove(&old) {
+                self.bytes = self.bytes.saturating_sub(old_size);
+                self.evictions += 1;
+            }
         }
         self.order.push_back(key.clone());
-        self.entries.insert(key, graph.clone());
+        self.entries.insert(key, (graph.clone(), size));
+        self.bytes = self.bytes.saturating_add(size);
         graph
     }
 
-    /// (hits, misses, stored graphs).
-    pub fn stats(&self) -> (u64, u64, usize) {
-        (self.hits, self.misses, self.entries.len())
+    /// (hits, misses, stored graphs, estimated bytes).
+    pub fn stats(&self) -> (u64, u64, usize, usize) {
+        (self.hits, self.misses, self.entries.len(), self.bytes)
+    }
+
+    /// Why entries were dropped or bypassed: (entry evictions, oversize graphs not stored).
+    pub fn pressure(&self) -> (u64, u64) {
+        (self.evictions, self.oversized)
     }
 }
 
@@ -545,6 +589,36 @@ mod tests {
         let raised = parse_hotwords(&many, 2500);
         assert_eq!(raised.len(), 2500);
         assert_eq!(raised[2499], "term2499");
+    }
+
+    fn test_context_graph(phrases: &[&str]) -> SharedContextGraph {
+        let pieces: Vec<String> = ["<blank>", "▁a", "b", "▁c", "d"].iter().map(|s| s.to_string()).collect();
+        let allowed: Vec<u32> = (1..pieces.len() as u32).collect();
+        std::sync::Arc::new(tinyasr::ContextGraph::from_phrases(&pieces, &allowed, phrases, 1.3).unwrap())
+    }
+
+    #[test]
+    fn context_cache_is_byte_bounded_and_evicts() {
+        use std::sync::Arc;
+        let graph = test_context_graph(&["ab", "cd"]);
+        let size = graph.approx_bytes();
+        assert!(size > 0);
+        let mut cache = ContextCache::new(8, size);
+        let stored = cache.store("one".into(), graph.clone());
+        assert!(Arc::ptr_eq(&stored, &graph));
+        assert_eq!(cache.stats(), (0, 0, 1, size));
+        assert!(cache.lookup("one").is_some());
+        // A second graph of the same size exceeds the one-graph byte budget, so the first is evicted.
+        cache.store("two".into(), test_context_graph(&["ab", "cd"]));
+        assert!(cache.lookup("one").is_none());
+        assert!(cache.lookup("two").is_some());
+        assert_eq!(cache.pressure(), (1, 0));
+        // A single graph larger than the whole budget is still used but not retained.
+        let mut tiny = ContextCache::new(8, size - 1);
+        let passed = tiny.store("big".into(), graph);
+        assert_eq!(passed.approx_bytes(), size);
+        assert_eq!(tiny.stats().2, 0);
+        assert_eq!(tiny.pressure(), (0, 1));
     }
 
     #[test]
