@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tiny_http::{Header, Response, Server, StatusCode};
 use tinyasr::Models;
-use tinyasr_server::{App, Config, Ellipsis, ItnMode, Logger, http, read_model, ws};
+use tinyasr_server::{App, Config, ContextCache, Ellipsis, ItnMode, Logger, http, read_model, ws};
 
 /// Verifies RFC 6455 WebSocket upgrade + binary/text/ping/close frames over a real loopback TCP socket
 /// (runs everywhere, without requiring downloaded model weights).
@@ -158,6 +158,7 @@ fn live_server_http_and_ws_streaming() {
         },
         models: Mutex::new(models),
         lid: None,
+        context_cache: Mutex::new(ContextCache::default()),
         langs,
         log: Mutex::new(Logger::open(log_path.clone())),
         started_unix: SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(),

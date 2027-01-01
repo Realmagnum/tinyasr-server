@@ -67,7 +67,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-pub use context::{DEFAULT_CONTEXT_SCORE, MAX_EXPLICIT_PHRASES};
+pub use context::{ContextGraph, DEFAULT_CONTEXT_SCORE, MAX_EXPLICIT_PHRASES, SharedContextGraph};
 pub use file::Transcription;
 pub use session::Session;
 pub use vad::{Vad, VadState};
@@ -245,6 +245,13 @@ impl Models {
     /// The code of the model's `k`-th language.
     fn code(&self, k: usize) -> &str {
         &self.asr.langs[k].code
+    }
+
+    /// Build an immutable context graph for explicit phrases and one language, wrapped for sharing across requests.
+    /// The graph can be passed to [`Transcription::set_context_graph`] or [`Session::set_context_graph`].
+    pub fn build_context_graph(&self, lang: &str, phrases: &[&str], score: f32) -> Result<Option<SharedContextGraph>, String> {
+        let lang = self.one_lang(lang)?;
+        Ok(self.asr.build_context_phrases(lang, phrases, score).map(context::shared))
     }
 
     /// Streaming chunk of the recognizer (ms).

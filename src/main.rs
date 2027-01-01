@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use tinyasr::Models;
-use tinyasr_server::{App, Logger, USAGE, http, load_lid, parse_config, read_model, set_tinypar_path};
+use tinyasr_server::{App, ContextCache, Logger, USAGE, http, load_lid, parse_config, read_model, set_tinypar_path};
 
 /// Connections handled at once, of any kind.
 const MAX_CONNECTIONS: usize = 32;
@@ -66,6 +66,7 @@ fn main() {
         cfg,
         lid,
         models: Mutex::new(models),
+        context_cache: Mutex::new(ContextCache::default()),
         langs,
         log: Mutex::new(logger),
         started_unix: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),

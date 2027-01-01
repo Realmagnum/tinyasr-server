@@ -90,7 +90,7 @@ pub struct Session<'m> {
     prev_ends: Vec<(f64, String)>, // and the one before it
     last_frozen: Vec<(f64, String)>, // last few frozen words (end s, norm) to dedup late stream tail after freeze
     committed: Vec<Vec<Word>>, // kept only when tinypar is set, to format with full context at finish()
-    ctx_graph: Option<crate::context::ContextGraph>, // context biasing for full-context re-decodes
+    ctx_graph: Option<crate::context::SharedContextGraph>, // shared context biasing for full-context re-decodes
 }
 
 impl<'m> Session<'m> {
@@ -154,7 +154,7 @@ impl<'m> Session<'m> {
             self.ctx_graph = None;
             return;
         }
-        self.ctx_graph = self.m.asr.build_context(self.lang, sources, score);
+        self.ctx_graph = self.m.asr.build_context(self.lang, sources, score).map(crate::context::shared);
     }
 
     /// Bias full-context re-decodes toward explicit hotword phrases. Pass empty `phrases` to clear.
@@ -163,7 +163,12 @@ impl<'m> Session<'m> {
             self.ctx_graph = None;
             return;
         }
-        self.ctx_graph = self.m.asr.build_context_phrases(self.lang, phrases, score);
+        self.ctx_graph = self.m.asr.build_context_phrases(self.lang, phrases, score).map(crate::context::shared);
+    }
+
+    /// Use a prebuilt shared context graph (for example from a server-side cache). Pass `None` to clear.
+    pub fn set_context_graph(&mut self, graph: Option<crate::context::SharedContextGraph>) {
+        self.ctx_graph = graph;
     }
 
     /// The session's language: the model's own code for the one given.
@@ -371,7 +376,7 @@ impl<'m> Session<'m> {
         let start = ((self.open0 - self.aud0).max(0) / FR) as usize;
         let end = ((self.pos - self.aud0).max(0) / FR) as usize;
         let speech = self.strong.iter().take(end).skip(start).map(|&v| v as usize).sum::<usize>() >= 4;
-        let tk = self.m.asr.full(&x, self.lang, beam, true, self.ctx_graph.as_ref(), speech);
+        let tk = self.m.asr.full(&x, self.lang, beam, true, self.ctx_graph.as_deref(), speech);
         let secs = match (t0, self.now()) {
             (Some(a), Some(b)) => b - a,
             _ => x.len() as f64 / SR as f64 * self.opt.decode_rtf as f64,

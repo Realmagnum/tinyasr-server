@@ -70,7 +70,7 @@ pub struct Transcription<'m> {
     last_end: f64, // end of the last word given out (s)
     para: crate::tinypar::ParaState,
     pending: alloc::collections::VecDeque<Vec<Word>>, // multi-piece lookahead (~4 pieces) when tinypar is bound
-    ctx_graph: Option<crate::context::ContextGraph>, // context biasing
+    ctx_graph: Option<crate::context::SharedContextGraph>, // shared immutable context biasing
     eof: bool,
 }
 
@@ -100,7 +100,7 @@ impl<'m> Transcription<'m> {
             self.ctx_graph = None;
             return;
         }
-        self.ctx_graph = self.m.asr.build_context(self.lang, sources, score);
+        self.ctx_graph = self.m.asr.build_context(self.lang, sources, score).map(crate::context::shared);
     }
 
     /// Bias beam search toward explicit hotword phrases. Pass empty `phrases` to clear biasing.
@@ -109,7 +109,12 @@ impl<'m> Transcription<'m> {
             self.ctx_graph = None;
             return;
         }
-        self.ctx_graph = self.m.asr.build_context_phrases(self.lang, phrases, score);
+        self.ctx_graph = self.m.asr.build_context_phrases(self.lang, phrases, score).map(crate::context::shared);
+    }
+
+    /// Use a prebuilt shared context graph (for example from a server-side cache). Pass `None` to clear.
+    pub fn set_context_graph(&mut self, graph: Option<crate::context::SharedContextGraph>) {
+        self.ctx_graph = graph;
     }
 
     /// Append a chunk of 16 kHz mono f32 samples. Ignored after [`Self::finish`].
@@ -387,7 +392,7 @@ impl Transcription<'_> {
             let full = !end && b >= cap_end && (b < n || !self.audio_eof); // cut short: more speech may follow
             let last = !end && self.audio_eof && b >= n; // the audio ends inside the sentence
             let a = self.open0.saturating_sub(self.ctx).max(self.base_frame);
-            let cg = self.ctx_graph.as_ref();
+            let cg = self.ctx_graph.as_deref();
             // Only this piece counts. Left context and future lookahead must not license a rescue.
             let speech = self.strong[self.open0 - self.base_frame..b - self.base_frame]
                 .iter().map(|&v| v as usize).sum::<usize>() >= 4;
