@@ -246,7 +246,12 @@
  pub unsafe extern "C" fn tinyasr_file_push(f: *mut CFile, pcm: *const f32, n: usize) {
 --- a/src/file.rs
 +++ b/src/file.rs
-@@ -24,10 +24,33 @@
+@@ -21,13 +21,38 @@
+
+ /// Frames of silence that end a sentence.
+ const LONG: usize = 75;
++/// Retain the same second of lead-in as compress() across an input boundary.
++const LEAD: usize = 25;
  /// Maximum left context frames a subsequent piece may request (4 s).
  const MAX_CTX: usize = (4 * SR / FR) as usize;
  
@@ -280,7 +285,7 @@
      vf: Vec<bool>,   // speech flags per frame from `base_frame` onward (as far as needed; see `heard_to`)
      base_frame: usize,
      total_samples: usize, // total samples pushed so far (excluding final zero-padding)
-@@ -40,6 +63,7 @@
+@@ -40,6 +65,7 @@
      open0: usize,        // global frame where the next piece starts
      ctx: usize,          // frames of left context for it
      eou_tried_to: usize, // global frame up to which EOU was already checked for the current `open0`
@@ -288,7 +293,7 @@
      ended: bool,
      last_end: f64, // end of the last word given out (s)
      para: crate::tinypar::ParaState,
-@@ -57,9 +81,9 @@
+@@ -57,9 +83,9 @@
      pub fn new(m: &'m Models, lang: &str, beam: usize) -> Result<Transcription<'m>, String> {
          let lang = m.one_lang(lang)?;
          Ok(Transcription {
@@ -300,7 +305,7 @@
              para: crate::tinypar::ParaState::new(), pending: alloc::collections::VecDeque::new(),
              ctx_graph: None, eof: false,
          })
-@@ -141,6 +165,7 @@
+@@ -141,6 +167,7 @@
              if drop_f > 0 {
                  self.audio.drain(..drop_f * FR as usize);
                  self.vf.drain(..drop_f);
@@ -308,7 +313,7 @@
                  self.base_frame += drop_f;
              }
          }
-@@ -155,16 +180,19 @@
+@@ -155,16 +182,19 @@
          let base_samp = self.base_frame * FR as usize;
          for f in self.base_frame + self.vf.len()..to {
              let end = (f + 1) * FR as usize;
@@ -328,15 +333,23 @@
          }
      }
  
-@@ -275,6 +303,7 @@
-                     // Discard pure silence behind `open0` so long silent stretches don't grow the buffer.
+@@ -271,10 +301,13 @@
+         let share = self.m.asr.has_head();
+         loop {
+             let Some(first) = self.speech_from(self.open0) else {
+-                if !self.audio_eof && self.ctx == 0 {
+-                    // Discard pure silence behind `open0` so long silent stretches don't grow the buffer.
++                if self.audio_eof {
                      self.open0 = n;
++                } else if self.ctx == 0 {
++                    // VAD can flag the onset several frames into the next push.
++                    self.open0 = self.open0.max(n.saturating_sub(LEAD));
                      self.eou_tried_to = 0;
 +                    self.eou_cache = None;
                      self.drain_old();
                  }
                  return None;
-@@ -287,7 +316,12 @@
+@@ -287,7 +320,12 @@
              let mut pre = None; // the frame map and encoder output the head read
              let mut heard = None; // and where its audio stops (s)
              while b < n && b < cap_end && quiet < LONG {
@@ -350,11 +363,12 @@
                  b += 1;
                  // 0.24 s into a pause: has the speaker finished? (the turn so far, <= 30 s; ended at 0.48 s of silence)
                  if quiet == 6 && self.m.asr.has_head() {
-@@ -301,16 +335,33 @@
+@@ -301,16 +339,34 @@
                              // the turn as a decoding hears it (long silences cut), up to this point of the pause
                              let (mut x, map) = compress(self.audio_slice(self.open0, b), self.vf_slice(self.open0, b), self.open0 as i64);
                              x.truncate(map.len() * FR as usize);
-+                            let exact_raw = map.len() == b - self.open0 && x.len() == (b - self.open0) * FR as usize;
++                            let exact_raw = map.len() == b - self.open0
++                                && map.iter().enumerate().all(|(i, &frame)| frame == (self.open0 + i) as i64);
                              let e = self.m.asr.encode_audio(&x, self.lang);
                              let p = e.as_ref().and_then(|(enc, te)| self.m.asr.head_on(enc, *te, self.lang).1);
                              if p.is_some_and(|p| p > 0.5) {
@@ -385,7 +399,7 @@
                          };
                          if p.is_some_and(|p| p > 0.5) {
                              b = (b + 6).min(n);
-@@ -332,11 +383,25 @@
+@@ -332,11 +388,25 @@
              let last = !end && self.audio_eof && b >= n; // the audio ends inside the sentence
              let a = self.open0.saturating_sub(self.ctx).max(self.base_frame);
              let cg = self.ctx_graph.as_ref();
@@ -413,7 +427,7 @@
                  }
              };
              let tk: Vec<Token> = if map.is_empty() {
-@@ -363,9 +428,14 @@
+@@ -363,9 +433,14 @@
                      // live, on the turn with at least 0.24 s of silence after it) gives a full stop if the speaker had
                      // finished, "..." if not
                      let from = self.open0.max(b.saturating_sub(750));
@@ -431,7 +445,7 @@
                          w.w = close(&w.w, p > 0.5, &self.m.asr.langs[self.lang]);
                      }
                  }
-@@ -382,6 +452,7 @@
+@@ -382,6 +457,7 @@
                  self.open0 = next;
                  self.ctx = ctx;
                  self.eou_tried_to = 0;
@@ -439,7 +453,7 @@
                  self.drain_old();
                  continue;
              }
-@@ -393,6 +464,7 @@
+@@ -393,6 +469,7 @@
              self.open0 = next;
              self.ctx = ctx;
              self.eou_tried_to = 0;
@@ -447,7 +461,7 @@
              self.drain_old();
              self.ended = ended;
              return Some(out);
-@@ -404,3 +476,25 @@
+@@ -404,3 +481,25 @@
  fn cut(ws: &[W], j: usize) -> usize {
      ((ws[j].te + ws[j + 1].t) / 2.0 / 0.04 + 0.5) as usize
  }
@@ -478,15 +492,60 @@
 @@ -67,7 +67,7 @@
  use alloc::string::String;
  use alloc::vec::Vec;
- 
+
 -pub use context::DEFAULT_CONTEXT_SCORE;
 +pub use context::{DEFAULT_CONTEXT_SCORE, MAX_EXPLICIT_PHRASES};
  pub use file::Transcription;
  pub use session::Session;
  pub use vad::{Vad, VadState};
+@@ -183,6 +183,12 @@
+             Some(bytes) if !bytes.is_empty() => Some(tinypar::TinyPar::from_bytes(bytes)?),
+             _ => None,
+         };
++        Ok(())
++    }
++
++    /// Load a required, uncompressed TPAR4 model. Empty input is an error.
++    pub fn set_tinypar_bytes(&mut self, bytes: &[u8]) -> Result<(), &'static str> {
++        self.para = Some(tinypar::TinyPar::from_bytes(bytes)?);
+         Ok(())
+     }
+
 --- a/src/model.rs
 +++ b/src/model.rs
-@@ -1310,7 +1310,7 @@
+@@ -1239,6 +1239,17 @@
+     }
+ }
+
++/// The decoder context before the first token: a zero row, as training pads it (`F.pad`).
++const NO_TOKEN: u32 = u32::MAX;
++
++fn start_context(context: usize) -> Vec<u32> {
++    let mut ctx = vec![NO_TOKEN; context];
++    if context > 0 {
++        ctx[context - 1] = 0;
++    }
++    ctx
++}
++
+ /// The decoder's token embeddings (vocabulary x d): f32, or int8 rows with one scale each (as in the file).
+ enum Emb {
+     F32(Vec<f32>, usize),
+@@ -1258,6 +1269,13 @@
+
+     /// Writes the embedding of token `id` into `out[..d]`.
+     fn row_into(&self, id: u32, out: &mut [f32]) {
++        if id == NO_TOKEN {
++            let d = match self {
++                Emb::F32(_, d) | Emb::I8 { d, .. } => *d,
++            };
++            out[..d].fill(0.0);
++            return;
++        }
+         let id = id as usize;
+         match self {
+             Emb::F32(v, d) => out[..*d].copy_from_slice(&v[id * d..(id + 1) * d]),
+@@ -1310,7 +1328,7 @@
      logp: f32,
      toks: Vec<Token>,
      pending: bool, // TDT beam: the last token is not yet in `dec` (advanced only if the hypothesis survives pruning)
@@ -495,7 +554,7 @@
  }
  
  struct DecConv2 {
-@@ -2217,6 +2217,7 @@
+@@ -2217,6 +2235,7 @@
          lang: usize,
          beam: usize,
          ctx: Option<&crate::context::ContextGraph>,
@@ -503,7 +562,7 @@
      ) -> Vec<Token> {
          let ep = self.joiner.enc.apply(enc, t);
          let mut ihc = IhCache::default();
-@@ -2350,7 +2351,32 @@
+@@ -2350,7 +2369,32 @@
                  h.logp += cg.finalize(h.ctx);
              }
          }
@@ -537,7 +596,7 @@
      }
  
      fn start_beam(&self, lang: usize) -> Vec<Hyp> {
-@@ -2407,9 +2433,9 @@
+@@ -2407,9 +2451,9 @@
      /// this thread alone (the encoder still on all): its steps are small, and the other threads sleep through it
      /// instead of spinning between them (live re-decodes on a phone: ~10% fewer cycles, words ~7 ms later). The same
      /// results either way.
@@ -549,7 +608,7 @@
              None => Vec::new(),
          }
      }
-@@ -2425,11 +2451,11 @@
+@@ -2425,11 +2469,11 @@
      }
  
      /// The decoding of an encoder output (`te` frames): beam search, or greedy for `beam` 1.
@@ -563,9 +622,62 @@
                  }
                  let mut hyps = self.start_beam(lang);
                  self.beam_rnnt(enc, te, lang, &mut hyps, 0, beam, ctx);
+@@ -2473,7 +2517,7 @@
+             let mut last = vec![0.0; HEAD_K * d];
+             last[(HEAD_K - n) * d..].copy_from_slice(&enc[(te - n) * d..te * d]);
+             let ids: Vec<u32> = toks.iter().map(|t| t.id).filter(|&i| i != 12).collect();
+-            let mut ctx = vec![0u32; self.context];
++            let mut ctx = start_context(self.context);
+             ctx.extend(&ids);
+             let mut y = self.decoder_y(&ctx);
+             if let Some(l) = &self.lstm {  // hybrid decoder: + the LSTM output after [blank] + the text (eou_head.py)
+@@ -2513,7 +2557,7 @@
+
+ impl Decoding {
+     fn new(m: &Model, lang: usize) -> Decoding {
+-        let ctx = vec![0; m.context];
++        let ctx = start_context(m.context);
+         let n = m.lstm.as_ref().map_or(0, |l| l.hidden);
+         let (mut h, mut c) = (vec![0.0; n], vec![0.0; n]);
+         if let Some(l) = &m.lstm {  // training runs the LSTM over [blank] + labels: the start state has seen blank
+@@ -2762,5 +2806,25 @@
+         bad.extend_from_slice(&0u32.to_le_bytes()); // tensors
+         bad.extend_from_slice(&0u32.to_le_bytes()); // pieces
+         assert!(Model::from_bytes(&bad).is_err());
++    }
++
++    #[test]
++    fn start_context_pads_leading_slots_with_zero_embedding() {
++        assert_eq!(start_context(0), Vec::<u32>::new());
++        assert_eq!(start_context(1), vec![0]);
++        assert_eq!(start_context(2), vec![NO_TOKEN, 0]);
++        assert_eq!(start_context(3), vec![NO_TOKEN, NO_TOKEN, 0]);
++
++        let f32_emb = Emb::F32(vec![1.0, 2.0, 3.0, 4.0], 2);
++        let mut out = vec![9.0, 9.0, 9.0];
++        f32_emb.row_into(NO_TOKEN, &mut out);
++        assert_eq!(out, vec![0.0, 0.0, 9.0]);
++        assert_eq!(f32_emb.row(0), vec![1.0, 2.0]);
++
++        let i8_emb = Emb::I8 { q: vec![2, -4, 6, 8], s: vec![0.5, 1.0], d: 2 };
++        let mut out = vec![7.0, 7.0];
++        i8_emb.row_into(NO_TOKEN, &mut out);
++        assert_eq!(out, vec![0.0, 0.0]);
++        assert_eq!(i8_emb.row(0), vec![1.0, -2.0]);
+     }
+ }
 --- a/src/session.rs
 +++ b/src/session.rs
-@@ -54,6 +54,7 @@
+@@ -43,6 +43,8 @@
+ pub(crate) const CAP: i64 = 20 * SR;
+ /// Silence after the audio of a full pass (the model writes the last word only once it has heard some).
+ pub(crate) const TAIL: usize = 12800;
++/// Keep 320 ms of quiet before speech, including after tight sentence cuts.
++const LEAD_MIN: usize = 8;
+
+ pub struct Session<'m> {
+     m: &'m Models,
+@@ -54,6 +56,7 @@
      stoks: Vec<Token>,
      pending: Vec<f32>, // input not making a whole frame yet
      aud: Vec<f32>,     // kept audio, whole frames
@@ -573,7 +685,7 @@
      vf: Vec<bool>,     // their voiced flags
      last_end: f64,     // end of the last committed word (s)
      aud0: i64,         // sample of aud[0]
-@@ -107,6 +108,7 @@
+@@ -107,6 +110,7 @@
              pending: Vec::new(),
              aud: Vec::new(),
              vf: Vec::new(),
@@ -581,7 +693,7 @@
              last_end: 0.0,
              aud0: 0,
              pos: 0,
-@@ -269,6 +271,7 @@
+@@ -269,6 +273,7 @@
          let k = k.min(self.aud.len() / FR as usize);
          self.aud.drain(..k * FR as usize);
          self.vf.drain(..k.min(self.vf.len()));
@@ -589,7 +701,7 @@
          self.aud0 += k as i64 * FR;
          // stream tokens before that too, up to a word start (the words after it come out the same)
          let first = |t: &Token| t.frame as i64 * FR >= keep;
-@@ -363,7 +366,10 @@
+@@ -363,7 +368,10 @@
          // the search on this thread: other threads sleep through its small steps (fewer cycles, a few ms later);
          // in low_cpu mode, mid-sentence live refreshes use greedy (beam 1), while sentence-end / finish use opt.beam
          let beam = if self.opt.low_cpu && !final_pass { 1 } else { self.opt.beam };
@@ -601,7 +713,7 @@
          let secs = match (t0, self.now()) {
              (Some(a), Some(b)) => b - a,
              _ => x.len() as f64 / SR as f64 * self.opt.decode_rtf as f64,
-@@ -539,9 +545,11 @@
+@@ -539,9 +547,11 @@
          // Silero, 32 ms chunks; speech from p > vad_on until p <= vad_off
          let (vad_on, vad_off) = (self.m.asr.vad_on, self.m.asr.vad_off);
          self.vbuf.extend_from_slice(&f);
@@ -613,7 +725,7 @@
              self.v_on = p > vad_on || (self.v_on && p > vad_off);
          }
          let voiced = self.v_on;
-@@ -600,6 +608,7 @@
+@@ -600,6 +610,7 @@
          }
          self.quiet = if voiced { 0 } else { self.quiet + 1 };
          self.vf.push(voiced);
@@ -621,6 +733,58 @@
          if voiced {
              self.full_dirty = true;
          }
+@@ -649,12 +660,17 @@
+         }
+         i = j;
+     }
+-    let mut x = Vec::with_capacity(keep.len() * FR as usize + TAIL);
++    // Synthetic frames map to the first real frame. No subtraction or unsigned timestamp wrap.
++    let pad = first.map_or(0, |f| LEAD_MIN.saturating_sub(keep.iter().position(|&k| k >= f).unwrap_or(keep.len())));
++    let mut x = Vec::with_capacity((pad + keep.len()) * FR as usize + TAIL);
++    x.resize(pad * FR as usize, 0.0);
+     for &k in &keep {
+         x.extend_from_slice(&fr[k * FR as usize..(k + 1) * FR as usize]);
+     }
+     x.resize(x.len() + TAIL, 0.0);
+-    (x, keep.into_iter().map(|k| a + k as i64).collect())
++    let first_frame = a + keep.first().copied().unwrap_or(0) as i64;
++    let map = core::iter::repeat_n(first_frame, pad).chain(keep.into_iter().map(|k| a + k as i64)).collect();
++    (x, map)
+ }
+
+ /// Index j of the longest gap between word j and j + 1.
+@@ -689,6 +705,31 @@
+     use super::*;
+     use crate::model::LangInfo;
+
++    #[test]
++    fn compress_pads_short_lead_without_negative_frames() {
++        let fr = vec![0.0; 20 * FR as usize];
++        let mut v = vec![true; 20];
++        let (x, map) = compress(&fr, &v, 0);
++        assert_eq!(x.len(), (LEAD_MIN + 20) * FR as usize + TAIL);
++        assert_eq!(map.len(), LEAD_MIN + 20);
++        assert!(map[..LEAD_MIN].iter().all(|&f| f == 0));
++        assert_eq!(map[LEAD_MIN], 0);
++        assert_eq!(map[LEAD_MIN + 1], 1);
++        v[..2].fill(false);
++        let (x, map) = compress(&fr, &v, 174);
++        assert_eq!(x.len(), (6 + 20) * FR as usize + TAIL);
++        assert!(map[..6].iter().all(|&f| f == 174));
++        assert_eq!(map[6], 174);
++        assert_eq!(map[8], 176);
++        v[..10].fill(false);
++        let (x, map) = compress(&fr, &v, 100);
++        assert_eq!(x.len(), 20 * FR as usize + TAIL);
++        assert_eq!(map[0], 100);
++        let (x, map) = compress(&fr, &vec![false; 20], 0);
++        assert_eq!(x.len(), 20 * FR as usize + TAIL);
++        assert_eq!(map.len(), 20);
++    }
++
+     /// The end-of-turn rules' marks: no mark or a plain full stop is closed ("..." or the full stop); ? ! "..." stay;
+     /// Khmer is never closed.
+     #[test]
 --- a/src/kernels.rs
 +++ b/src/kernels.rs
 @@ -1829,20 +1829,20 @@
@@ -647,3 +811,121 @@
                      let bp = bias[j0..].as_ptr();
                      for pp in 0..pairs {
                          let qa = act.q.as_ptr().add(pp * 2 * k);
+--- a/src/lid/mod.rs
++++ b/src/lid/mod.rs
+@@ -43,6 +43,32 @@
+ const MAX_SAMPLES: usize = 30 * SAMPLE_RATE as usize;
+ const MAX_POS: usize = MAX_SAMPLES / HOP / 2; // 1500 encoder frames (50 per second)
+
++/// Keep the full speech up to the encoder limit, then sample its start, middle and end.
++/// Offsets are in speech time, so a long silence cannot use up a window.
++fn speech_sample(audio: &[f32], ranges: &[(usize, usize)]) -> Vec<f32> {
++    let total: usize = ranges.iter().map(|(s, e)| e - s).sum();
++    let mut out = Vec::with_capacity(total.min(MAX_SAMPLES));
++    let width = MAX_SAMPLES / 3;
++    let offsets = [0, total.saturating_sub(width) / 2, total.saturating_sub(width)];
++    let (starts, size) = if total <= MAX_SAMPLES { (&offsets[..1], total) } else { (&offsets[..], width) };
++    for &start in starts {
++        let mut pos = 0;
++        for &(s, e) in ranges {
++            let next = pos + (e - s);
++            let lo = start.max(pos);
++            let hi = (start + size).min(next);
++            if lo < hi {
++                out.extend_from_slice(&audio[s + (lo - pos)..s + (hi - pos)]);
++            }
++            pos = next;
++            if pos >= start + size {
++                break;
++            }
++        }
++    }
++    out
++}
++
+ /// How the clip is fed to the encoder.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum Mode {
+@@ -594,10 +620,10 @@
+     /// one the user writes: only "uz-Cyrl", not every "uz-..."). A plain code for several languages gives the
+     /// one heard ("ku": "ku-Sorani" or "ku-Kurmanji").
+     ///
+-    /// Only the speech is heard if the model has a VAD ([`Self::set_vad`]), and only its first 30 s: a minute from
+-    /// the start of a recording is enough. None: no speech, or no candidate this model knows.
++    /// With VAD, sample up to 30 s of speech across the recording. Without it, hear the first 30 s.
++    /// None: no speech, or no candidate this model knows.
+     pub fn detect(&self, audio: &[f32], candidates: &[&str]) -> Option<(String, f32)> {
+-        let speech = self.speech(audio);
++        let speech = self.speech_ranges(audio).map(|ranges| speech_sample(audio, &ranges));
+         let x = speech.as_deref().unwrap_or(audio);
+         if x.is_empty() {
+             return None;
+@@ -1096,6 +1122,17 @@
+ #[cfg(test)]
+ mod restrict_tests {
+     use super::*;
++
++    #[test]
++    fn sample_in_speech_time() {
++        assert_eq!(speech_sample(&[1., 0., 2., 3.], &[(0, 1), (2, 4)]), [1., 2., 3.]);
++        let n = MAX_SAMPLES / 3;
++        let x: Vec<_> = (0..6 * n).map(|i| i as f32).collect();
++        let y = speech_sample(&x, &[(0, 2 * n), (3 * n, 6 * n)]);
++        assert_eq!(&y[..n], &x[..n]);
++        assert_eq!(&y[n..2 * n], &x[3 * n..4 * n]);
++        assert_eq!(&y[2 * n..], &x[5 * n..]);
++    }
+
+     #[test]
+     fn kurdish_codes() {
+--- a/include/tinylid.h
++++ b/include/tinylid.h
+@@ -59,8 +59,8 @@
+    to p_out (may be NULL). The likeliest candidate is returned even when the speech is in none of them: p is then low.
+    Spelling variants sound the same: of several listed ("uz-Latn,uz-Cyrl") the first is returned, so list the one the
+    user writes.
+-   Hears only the speech after tinylid_set_vad (recommended), and its first 30 s: a minute from the start of a
+-   recording is enough; live, call it once a few seconds were spoken. Runs on the threads of tinylid_set_threads.
++   With tinylid_set_vad, samples up to 30 s of speech across the recording. Otherwise hears the first 30 s.
++   Live, call it once a few seconds were spoken. Runs on the threads of tinylid_set_threads.
+    Returns 1; 0 when there is no speech or tinylid knows none of the candidates; -1 on a NULL model / audio / lang_out,
+    or a lang_out too small. lang_out is "" unless 1. */
+ int32_t tinylid_detect(const TinylidModel *m, const float *audio, size_t n, const char *candidates, char *lang_out,
+--- a/src/tinypar.rs
++++ b/src/tinypar.rs
+@@ -1000,11 +1000,14 @@
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++
++    fn test_model() -> Option<Vec<u8>> {
++        std::env::var_os("TINYPAR_MODEL").map(|path| std::fs::read(path).expect("read raw TPAR4 model"))
++    }
+
+     #[test]
+     fn tpar4_load_and_predict() {
+-        let p = "/home/uriel/projects/voice/tinypar_v5_q4g64.tpar";
+-        let Ok(bytes) = std::fs::read(p) else { return };
++        let Some(bytes) = test_model() else { return };
+         let m = TinyPar::from_bytes(&bytes).expect("load TPAR4");
+         assert_eq!(m.lang_id("en"), m.lang_id("en-US"));
+         assert_eq!(m.lang_id("zh-Hans"), m.lang_id("zh"));
+@@ -1046,7 +1049,7 @@
+         bad_sc.resize(bad_sc.len() + 2048, 0);
+         assert!(TinyPar::from_bytes(&bad_sc).is_err());
+         // Truncated real file
+-        if let Ok(bytes) = std::fs::read("/home/uriel/projects/voice/tinypar_v5_q4g64.tpar") {
++        if let Some(bytes) = test_model() {
+             assert!(TinyPar::from_bytes(&bytes[..bytes.len() - 10]).is_err());
+             assert!(TinyPar::from_bytes(&bytes[..100]).is_err());
+         }
+@@ -1054,8 +1057,7 @@
+
+     #[test]
+     fn never_breaks_mid_sentence_across_pieces() {
+-        let p = "/home/uriel/projects/voice/tinypar_v5_q4g64.tpar";
+-        let Ok(bytes) = std::fs::read(p) else { return };
++        let Some(bytes) = test_model() else { return };
+         let m = TinyPar::from_bytes(&bytes).expect("load TPAR4");
+         let mk = |s: &str| -> Vec<Word> {
+             s.split_whitespace()

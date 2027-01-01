@@ -88,6 +88,11 @@ struct ParsedNum {
 
 /// Normalizes spoken Russian numbers in `text` while preserving non-numeric prose and formatting.
 pub fn normalize_ru(text: &str) -> String {
+    // A number phrase cannot span a line or paragraph boundary.
+    text.split_inclusive('\n').map(normalize_line).collect()
+}
+
+fn normalize_line(text: &str) -> String {
     if text.is_empty() {
         return String::new();
     }

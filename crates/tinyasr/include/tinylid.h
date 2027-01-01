@@ -59,8 +59,8 @@ int32_t tinylid_predict_parallel(const TinylidModel *m, const float *audio, size
    to p_out (may be NULL). The likeliest candidate is returned even when the speech is in none of them: p is then low.
    Spelling variants sound the same: of several listed ("uz-Latn,uz-Cyrl") the first is returned, so list the one the
    user writes.
-   Hears only the speech after tinylid_set_vad (recommended), and its first 30 s: a minute from the start of a
-   recording is enough; live, call it once a few seconds were spoken. Runs on the threads of tinylid_set_threads.
+   With tinylid_set_vad, samples up to 30 s of speech across the recording. Otherwise hears the first 30 s.
+   Live, call it once a few seconds were spoken. Runs on the threads of tinylid_set_threads.
    Returns 1; 0 when there is no speech or tinylid knows none of the candidates; -1 on a NULL model / audio / lang_out,
    or a lang_out too small. lang_out is "" unless 1. */
 int32_t tinylid_detect(const TinylidModel *m, const float *audio, size_t n, const char *candidates, char *lang_out,

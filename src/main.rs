@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use tinyasr::Models;
-use tinyasr_server::{App, Logger, USAGE, http, parse_config, read_model};
+use tinyasr_server::{App, Logger, USAGE, http, load_lid, parse_config, read_model, set_tinypar_path};
 
 /// Connections handled at once, of any kind.
 const MAX_CONNECTIONS: usize = 32;
@@ -28,14 +28,19 @@ fn main() {
 
     let t0 = Instant::now();
     let asr = read_model(&cfg.model).unwrap_or_else(|e| fail(&mut logger, e));
-    let vad = std::fs::read(&cfg.vad).unwrap_or_else(|e| fail(&mut logger, format!("vad {}: {e}", cfg.vad.display())));
+    let vad = read_model(&cfg.vad).unwrap_or_else(|e| fail(&mut logger, format!("vad {}: {e}", cfg.vad.display())));
     let mut models = Models::load(tinyasr::Files { asr: &asr, vad: &vad }).unwrap_or_else(|e| fail(&mut logger, format!("load: {e}")));
     let model_bytes = asr.len();
     drop(asr); // the engine keeps its own packed copy
+    if let Some(path) = &cfg.tinypar {
+        set_tinypar_path(&mut models, path).unwrap_or_else(|e| fail(&mut logger, e));
+    }
+    let lid = cfg.lid.as_deref().map(|path| load_lid(path, &vad, cfg.threads))
+        .transpose().unwrap_or_else(|e| fail(&mut logger, e));
     drop(vad);
     models.set_threads(cfg.threads);
     let langs: Vec<String> = models.langs().iter().map(|l| l.to_string()).collect();
-    if !langs.iter().any(|l| l.eq_ignore_ascii_case(&cfg.lang)) {
+    if cfg.lang != "auto" && !langs.iter().any(|l| l.eq_ignore_ascii_case(&cfg.lang)) {
         fail(&mut logger, format!("--lang {}: the model has only {}", cfg.lang, langs.join(", ")));
     }
 
@@ -59,6 +64,7 @@ fn main() {
 
     let app = Arc::new(App {
         cfg,
+        lid,
         models: Mutex::new(models),
         langs,
         log: Mutex::new(logger),

@@ -29,11 +29,11 @@ gunzip -f models/silero_vad.onnx.gz
 ./target/release/tinyasr-server --model models/en-ru-uk.tzf.gz --vad models/silero_vad.onnx
 ```
 
-Check that it works:
+Check the server and transcribe a clip.
 
 ```sh
 curl http://127.0.0.1:8765/health
-# {"status":"ok","model":"tinyasr-ru-it-32m"}
+# {"status":"ok","model":"tinyasr-ru-it-32m","tinypar":false,"lid":false}
 
 curl http://127.0.0.1:8765/v1/audio/transcriptions \
   -F file=@clip.wav \
@@ -43,7 +43,34 @@ curl http://127.0.0.1:8765/v1/audio/transcriptions \
 
 The default model is [TinyASR-RU-IT](https://huggingface.co/alesha-pro/TinyASR-RU-IT): Russian, English and Ukrainian, tuned for conversational Russian and Russian-English tech speech. Any other TinyASR model works too: pass its `.tzf.gz` with `--model` and one of its languages with `--lang`.
 
+## Paragraphs, language detection and timestamps
+
+For longer recordings, enable TinyPar to restore line and paragraph breaks. TinyLID can select the language for each recording. Either model can be used on its own. The server reads raw and gzip-compressed files directly.
+
+```sh
+hf download TelegramMessenger/TinyASR models/tinypar.tpar.gz models/tinylid.bin.gz models/silero_vad.onnx.gz --local-dir .
+
+./target/release/tinyasr-server --model models/en-ru-uk.tzf.gz \
+  --vad models/silero_vad.onnx.gz --tinypar models/tinypar.tpar.gz \
+  --lid models/tinylid.bin.gz --lang auto
+```
+
+Request the transcript, detected language, duration, timed words and sentence segments in one call.
+
+```sh
+curl http://127.0.0.1:8765/v1/audio/transcriptions \
+  -F file=@meeting.wav -F language=auto -F response_format=verbose_json \
+  -F 'timestamp_granularities[]=word' -F 'timestamp_granularities[]=segment'
+```
+
+- `verbose_json` always includes `words` and `segments`. Times are seconds from the start of the recording. Word timestamps follow the spoken words, even when `itn=ru` combines several into one number. Segments have a zero-based `id`, `start`, `end` and `text`.
+- `text` preserves the line breaks (`\n`) and paragraph breaks (`\n\n`) TinyPar predicts for longer transcripts (at least 300 characters). Punctuation and capitalization come from the recognizer. File uploads use full-context decoding with beam width 4 by default.
+- With `language=auto`, Silero finds speech and TinyLID chooses among the recognizer's languages. For more than 30 seconds of speech it samples the beginning, middle and end. If confidence is below 0.60 or detection returns no result, the server uses the configured language, or with `--lang auto`, Russian if available and otherwise the first supported language. In verbose responses, `language_detected` distinguishes detection from fallback for automatic requests.
+- An unsupported language or `auto` without `--lid` returns HTTP 400. Omit `language` to use `--lang` (default `ru`).
+
 ## Streaming
+
+For live audio, specify a language for immediate results. With `lang=auto` and `--lid`, the server buffers the first five seconds (or until finish), selects one language for the session, then processes the buffered samples. Silence in that prefix can trigger the fallback. File uploads are preferable when speech starts late.
 
 ### Standalone CLI example
 
@@ -59,7 +86,7 @@ cargo run --release --example stream -- \
   --prompt "DeepSeek, PyTorch"
 ```
 
-Add `--realtime` to pace chunks at real-time speed, or `--itn ru` for Russian number formatting.
+Add `--realtime` to pace chunks at real-time speed, or `--itn ru` for Russian number formatting. The example also accepts `--tinypar` and `--lid`. With `--lang auto` it detects the language from the loaded WAV before playback.
 
 ### HTTP streaming (`POST /v1/audio/stream`)
 
@@ -71,11 +98,15 @@ ffmpeg -i clip.wav -f s16le -ar 16000 -ac 1 - 2>/dev/null | \
     "http://127.0.0.1:8765/v1/audio/stream?lang=ru&format=pcm_s16le&sample_rate=16000&prompt=DeepSeek,PyTorch"
 ```
 
-Each line is one JSON event:
+HTTP returns the event log after the upload. Use WebSocket for immediate updates. Each line is one JSON event.
+
 - `{"type":"partial","text":"...","open":"...","tail":"...","start":0.12,"end":1.44}`
 - `{"type":"commit","text":"...","start":0.12,"end":1.84,"words":[...]}`
 - `{"type":"replace","text":"...","words":[...]}`
-- `{"type":"done","text":"...","language":"ru","duration":3.20,"decode_ms":110,"rtf":0.034}`
+- `{"type":"eou","at":1.6,"p":0.82,"end_of_turn":true}`
+- `{"type":"done","end_of_turn":true,"text":"...","language":"ru","duration":3.20,"decode_ms":110,"rtf":0.034}`
+
+Append `commit` words. When TinyPar formats a longer transcript at finish, `replace` replaces the entire committed transcript and its word list. Use `done.text` as the final display text. An `eou` event reports a pause probe from models with an end-of-turn head. Its `end_of_turn` is true for a probability above 0.5. A probe can precede further speech.
 
 ### WebSocket streaming (`GET /v1/audio/stream`)
 
@@ -148,7 +179,7 @@ To stop it: `launchctl unload -w ~/Library/LaunchAgents/com.tinyasr.server.plist
 
 | Endpoint | What it does |
 | --- | --- |
-| `GET /health` | `{"status":"ok","model":"..."}` |
+| `GET /health` | `{"status":"ok","model":"...","tinypar":false,"lid":false}` |
 | `GET /v1/models` | OpenAI model list with the single loaded model |
 | `POST /v1/audio/transcriptions` | OpenAI Transcriptions, `multipart/form-data` |
 | `POST /v1/audio/stream` | Stream raw PCM chunks (`pcm_s16le` / `pcm_f32le`), returns `application/x-ndjson` |
@@ -160,8 +191,8 @@ Fields of `POST /v1/audio/transcriptions`:
 | --- | --- |
 | `file` | Required. WAV is decoded natively (any sample rate and channel count). Other formats (m4a, mp3, ogg, flac, webm) go through `ffmpeg` if it is installed. |
 | `prompt` | Optional hotwords, separated by commas, semicolons or new lines. Capped at `--max-hotwords` (default 2,000, up to 10,000). |
-| `language` | Optional: `ru`, `en`, `uk`. Empty or `auto` falls back to `--lang`. |
-| `response_format` | `json` (default), `text`, or `verbose_json` with word timestamps. |
+| `language` | A supported code or `auto` with `--lid`. Defaults to `--lang`. |
+| `response_format` | `json` (default), `text`, or `verbose_json` with word and segment timestamps. |
 | `itn` | Optional per-request override: `off` or `ru`. Defaults to `--itn`. |
 | `model` | Accepted and ignored: the server always uses the model it was started with. |
 
@@ -187,9 +218,11 @@ Every flag also reads an environment variable, shown by `tinyasr-server --help`.
 | `--bind` | `127.0.0.1` | Listen address |
 | `--port` | `8765` | Listen port |
 | `--model` | `models/en-ru-uk.tzf.gz` | `.tzf` or `.tzf.gz` |
-| `--vad` | `models/silero_vad.onnx` | Silero VAD |
+| `--vad` | `models/silero_vad.onnx` | Silero VAD, raw or gzip |
+| `--tinypar` | disabled | Paragraph model (`TINYASR_TINYPAR`) |
+| `--lid` | disabled | Language detector (`TINYASR_LID`) |
 | `--threads` | `4` | Inference threads |
-| `--lang` | `ru` | Language when the request has none or `auto` |
+| `--lang` | `ru` | Default language code or `auto` with `--lid` |
 | `--beam` | `4` | Beam width |
 | `--hotword-score` | `1.3` | Boost for `prompt` terms |
 | `--max-hotwords` | `2000` | Max hotwords per request (`0` disables, up to `10000`) |

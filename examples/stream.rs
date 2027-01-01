@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use tinyasr::{Event, Models, Options, Session, Word};
 use tinyasr_server::{
-    DEFAULT_MAX_HOTWORDS, ItnMode, MAX_HOTWORDS_LIMIT, audio, itn, join_words, parse_hotwords, pick_lang, read_model,
+    DEFAULT_MAX_HOTWORDS, ItnMode, MAX_HOTWORDS_LIMIT, audio, itn, join_words, parse_hotwords, load_lid, read_model, request_lang, resolve_lang, set_tinypar_path,
 };
 
 const USAGE: &str = "Usage: stream --model <path> --wav <file.wav> [options]
@@ -24,6 +24,8 @@ Options:
   --model <file>         .tzf or .tzf.gz model (required)
   --wav <file>           input WAV file (required)
   --vad <file>           silero_vad.onnx (default: models/silero_vad.onnx or sibling of --model)
+  --tinypar <file>       optional .tpar or .tpar.gz
+  --lid <file>           .bin or .bin.gz for --lang auto
   --lang <code>          language code (default: ru)
   --chunk-ms <n>         chunk size in ms, 40..=5000 (default: 320)
   --prompt <terms>       optional hotwords separated by commas, semicolons, or newlines
@@ -40,6 +42,8 @@ struct Args {
     model: PathBuf,
     wav: PathBuf,
     vad: Option<PathBuf>,
+    tinypar: Option<PathBuf>,
+    lid: Option<PathBuf>,
     lang: String,
     chunk_ms: usize,
     prompt: String,
@@ -55,6 +59,7 @@ fn parse_args() -> Result<Args, String> {
     let mut model: Option<PathBuf> = None;
     let mut wav: Option<PathBuf> = None;
     let mut vad: Option<PathBuf> = None;
+    let (mut tinypar, mut lid) = (None, None);
     let mut lang = String::from("ru");
     let mut chunk_ms: usize = 320;
     let mut prompt = String::new();
@@ -86,6 +91,8 @@ fn parse_args() -> Result<Args, String> {
             "model" => model = Some(val.into()),
             "wav" => wav = Some(val.into()),
             "vad" => vad = Some(val.into()),
+            "tinypar" => tinypar = Some(val.into()),
+            "lid" => lid = Some(val.into()),
             "lang" => lang = val.trim().to_ascii_lowercase(),
             "chunk-ms" => {
                 chunk_ms = val.trim().parse().map_err(|_| format!("--chunk-ms: not a number: {val}"))?;
@@ -121,6 +128,8 @@ fn parse_args() -> Result<Args, String> {
         model: model.ok_or("--model is required")?,
         wav: wav.ok_or("--wav is required")?,
         vad,
+        tinypar,
+        lid,
         lang,
         chunk_ms,
         prompt,
@@ -168,7 +177,7 @@ fn main() {
         eprintln!("stream: {e}");
         std::process::exit(1);
     });
-    let vad = std::fs::read(&vad_path).unwrap_or_else(|e| {
+    let vad = read_model(&vad_path).unwrap_or_else(|e| {
         eprintln!("stream: vad {}: {e}", vad_path.display());
         std::process::exit(1);
     });
@@ -177,10 +186,18 @@ fn main() {
         std::process::exit(1);
     });
     drop(asr);
+    let fail = |e: String| -> ! {
+        eprintln!("stream: {e}");
+        std::process::exit(1);
+    };
+    if let Some(path) = &args.tinypar {
+        set_tinypar_path(&mut models, path).unwrap_or_else(|e| fail(e));
+    }
+    let lid = args.lid.as_deref().map(|path| load_lid(path, &vad, args.threads)).transpose().unwrap_or_else(|e| fail(e));
     drop(vad);
     models.set_threads(args.threads);
     let langs: Vec<String> = models.langs().iter().map(|s| s.to_string()).collect();
-    let lang = pick_lang(Some(&args.lang), &langs, langs.first().map(String::as_str).unwrap_or("ru"));
+    let lang = request_lang(Some(&args.lang), &langs, "ru", lid.is_some()).unwrap_or_else(|e| fail(e));
 
     let wav_bytes = std::fs::read(&args.wav).unwrap_or_else(|e| {
         eprintln!("stream: wav {}: {e}", args.wav.display());
@@ -191,6 +208,7 @@ fn main() {
         std::process::exit(1);
     });
     let pcm = audio::resample(&mono, rate, audio::RATE);
+    let (lang, _) = resolve_lang(&lang, "ru", &models, lid.as_ref(), &pcm);
     let audio_secs = pcm.len() as f64 / audio::RATE as f64;
 
     let hotwords = parse_hotwords(&args.prompt, args.max_hotwords);
@@ -255,7 +273,7 @@ fn main() {
                     committed = words;
                     println!("[{audio_t:6.2}s] replace: {text}");
                 }
-                Event::Eou { .. } => {}
+                Event::Eou { at, p } => println!("[{at:6.2}s] end_of_turn={} p={p:.3}", p > 0.5),
             }
         }
     };

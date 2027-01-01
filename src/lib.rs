@@ -14,6 +14,8 @@ pub mod http;
 pub mod itn;
 pub mod ws;
 
+pub use http::request_lang;
+
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -46,6 +48,8 @@ pub struct Config {
     pub port: u16,
     pub model: PathBuf,
     pub vad: PathBuf,
+    pub tinypar: Option<PathBuf>,
+    pub lid: Option<PathBuf>,
     pub threads: usize,
     pub lang: String,
     pub beam: usize,
@@ -97,8 +101,10 @@ Options (each also reads the environment variable in brackets):
   --port <port>           listen port               [TINYASR_PORT]          default 8765
   --model <file>          .tzf or .tzf.gz           [TINYASR_MODEL]         default models/en-ru-uk.tzf.gz
   --vad <file>            silero_vad.onnx           [TINYASR_VAD]           default models/silero_vad.onnx
+  --tinypar <file>        optional .tpar or .tpar.gz [TINYASR_TINYPAR]
+  --lid <file>            optional .bin or .bin.gz   [TINYASR_LID]
   --threads <n>           inference threads         [TINYASR_THREADS]       default 4
-  --lang <code>           language when the request has none or \"auto\"  [TINYASR_LANG]  default ru
+  --lang <code>           default language or auto (requires --lid)  [TINYASR_LANG]  default ru
   --beam <n>              beam width                [TINYASR_BEAM]          default 4
   --hotword-score <f>     boost for prompt terms    [TINYASR_HOTWORD_SCORE] default 1.3
   --max-hotwords <n>      max hotwords per request (0 disables, max 10000)  [TINYASR_MAX_HOTWORDS]  default 2000
@@ -132,6 +138,9 @@ pub fn parse_config_from(args: &[String], env_lookup: impl Fn(&str) -> Option<St
             Some((k, v)) => (k.to_string(), v.to_string()),
             None => (rest.to_string(), it.next().ok_or_else(|| format!("--{rest} needs a value"))?.clone()),
         };
+        if matches!(key.as_str(), "tinypar" | "lid") && value.trim().is_empty() {
+            return Err(format!("--{key} needs a file path"));
+        }
         given.insert(key, value);
     }
     let mut take = |flag: &str, env: &str, default: &str| -> String {
@@ -149,7 +158,10 @@ pub fn parse_config_from(args: &[String], env_lookup: impl Fn(&str) -> Option<St
         return Err(format!("--max-hotwords: must be 0..={MAX_HOTWORDS_LIMIT}, got {max_hotwords}"));
     }
     let itn = ItnMode::parse(&take("itn", "TINYASR_ITN", "off")).map_err(|e| format!("--{e}"))?;
+    let optional_path = |s: String| (!s.is_empty()).then(|| PathBuf::from(s));
     let cfg = Config {
+        tinypar: optional_path(take("tinypar", "TINYASR_TINYPAR", "")),
+        lid: optional_path(take("lid", "TINYASR_LID", "")),
         bind: take("bind", "TINYASR_BIND", "127.0.0.1"),
         port: num("port", take("port", "TINYASR_PORT", "8765"))?,
         model: take("model", "TINYASR_MODEL", "models/en-ru-uk.tzf.gz").into(),
@@ -176,6 +188,9 @@ pub fn parse_config_from(args: &[String], env_lookup: impl Fn(&str) -> Option<St
     }
     if !(cfg.hotword_score.is_finite() && cfg.hotword_score > 0.0) {
         return Err("--hotword-score must be a positive number".into());
+    }
+    if cfg.lang == "auto" && cfg.lid.is_none() {
+        return Err("--lang auto requires --lid".into());
     }
     Ok(cfg)
 }
@@ -254,6 +269,7 @@ pub fn utc_now() -> String {
 pub struct App {
     pub cfg: Config,
     pub models: Mutex<Models>,
+    pub lid: Option<tinyasr::lid::Model>,
     pub langs: Vec<String>,
     pub log: Mutex<Logger>,
     pub started_unix: u64,
@@ -272,7 +288,7 @@ impl App {
     }
 }
 
-/// Reads a `.tzf` or `.tzf.gz` (told apart by the gzip magic, not the name) into memory.
+/// Reads a raw or gzip-compressed model (told apart by the gzip magic, not the name) into memory.
 pub fn read_model(path: &Path) -> Result<Vec<u8>, String> {
     let raw = std::fs::read(path).map_err(|e| format!("model {}: {e}", path.display()))?;
     if raw.starts_with(&[0x1f, 0x8b]) {
@@ -285,6 +301,41 @@ pub fn read_model(path: &Path) -> Result<Vec<u8>, String> {
     }
 }
 
+pub fn set_tinypar_path(models: &mut Models, path: &Path) -> Result<(), String> {
+    let bytes = read_model(path).map_err(|e| format!("--tinypar: {e}"))?;
+    models.set_tinypar_bytes(&bytes).map_err(|e| format!("--tinypar {}: {e}", path.display()))
+}
+
+pub fn load_lid(path: &Path, vad: &[u8], threads: usize) -> Result<tinyasr::lid::Model, String> {
+    let bytes = read_model(path).map_err(|e| format!("--lid: {e}"))?;
+    let mut lid = tinyasr::lid::Model::from_bytes(&bytes).map_err(|e| format!("--lid {}: {e}", path.display()))?;
+    lid.set_vad(vad).map_err(|e| format!("--lid: VAD: {e}"))?;
+    lid.set_threads(threads);
+    Ok(lid)
+}
+
+fn confident_language(candidate: Option<(String, f32)>) -> Option<String> {
+    candidate.filter(|(code, p)| *p >= 0.6 && !matches!(code.as_str(), "other" | "nospeech")).map(|(code, _)| code)
+}
+
+/// Returns the model's exact code and whether a detector decision was available.
+pub fn resolve_lang(lang: &str, default: &str, models: &Models, lid: Option<&tinyasr::lid::Model>, pcm: &[f32]) -> (String, bool) {
+    if lang != "auto" {
+        return (lang.to_string(), false);
+    }
+    let codes = models.langs();
+    if let Some(code) = confident_language(lid.and_then(|m| m.detect(pcm, &codes))) {
+        let base = code.split(['-', '_']).next().unwrap_or("");
+        if let Some(c) = codes.iter().find(|&&c| c == code).or_else(|| codes.iter().find(|&&c| c == base)) {
+            return (c.to_string(), true);
+        }
+    }
+    let fallback = codes.iter().find(|c| c.eq_ignore_ascii_case(default))
+        .or_else(|| codes.iter().find(|c| c.eq_ignore_ascii_case("ru")))
+        .or_else(|| codes.first());
+    (fallback.copied().unwrap_or("ru").to_string(), false)
+}
+
 /// The language of one request: the default (ru) when none is asked for, the asked one when the model has it.
 pub fn pick_lang(asked: Option<&str>, langs: &[String], default: &str) -> String {
     let a = asked.unwrap_or("").trim().to_lowercase();
@@ -295,11 +346,13 @@ pub fn pick_lang(asked: Option<&str>, langs: &[String], default: &str) -> String
         "ukrainian" | "украинский" | "українська" | "ukr" | "ua" => "uk",
         other => other,
     };
-    let base = a.split(['-', '_']).next().unwrap_or("");
+    let canonical = a.replace('_', "-");
+    let base = canonical.split('-').next().unwrap_or("");
     langs
         .iter()
-        .find(|l| l.eq_ignore_ascii_case(a))
+        .find(|l| l.replace('_', "-").eq_ignore_ascii_case(&canonical))
         .or_else(|| langs.iter().find(|l| l.eq_ignore_ascii_case(base)))
+        .or_else(|| langs.iter().find(|l| l.split(['-', '_']).next().is_some_and(|c| c.eq_ignore_ascii_case(&canonical))))
         .cloned()
         .unwrap_or_else(|| default.to_string())
 }
@@ -365,7 +418,6 @@ pub fn transcribe(app: &App, models: &Models, lang: &str, pcm: &[f32], hotwords:
         t.set_context_phrases(&phrases, app.cfg.hotword_score);
     }
     let lang = t.lang().to_string();
-    let mut text = String::new();
     let mut words = Vec::new();
     // Fed in 30 s pieces, taking the words out as they come: the engine then keeps only a sliding window of a long
     // recording instead of a second copy of all of it (a dictation clip is one piece either way).
@@ -378,15 +430,9 @@ pub fn transcribe(app: &App, models: &Models, lang: &str, pcm: &[f32], hotwords:
         if chunks.peek().is_none() {
             t.finish();
         }
-        for w in t.by_ref().flatten() {
-            if !w.join && !text.is_empty() {
-                text.push(' ');
-            }
-            text.push_str(&w.text);
-            words.push(w);
-        }
+        words.extend(t.by_ref().flatten());
     }
-    let mut text = text.trim().to_string();
+    let mut text = join_words(&words).trim().to_string();
     let ellipsis_closed = close_ellipsis(&mut text, app.cfg.final_ellipsis);
     if ellipsis_closed && let Some(last) = words.last_mut() {
         close_ellipsis(&mut last.text, app.cfg.final_ellipsis);
@@ -494,6 +540,44 @@ mod tests {
         assert_eq!(run("Так... и что?", Ellipsis::Period), ("Так... и что?".into(), false));
         assert_eq!(run("Готово.", Ellipsis::Period), ("Готово.".into(), false));
         assert_eq!(run("...", Ellipsis::Period), ("...".into(), false));
+    }
+
+    #[test]
+    fn detection_requires_a_confident_language() {
+        assert_eq!(confident_language(Some(("en".into(), 0.6))).as_deref(), Some("en"));
+        for (lang, p) in [("uk", 0.59999), ("ru", f32::NAN), ("other", 0.93), ("nospeech", 0.99)] {
+            assert!(confident_language(Some((lang.into(), p))).is_none());
+        }
+        assert!(confident_language(None).is_none());
+    }
+
+    #[test]
+    fn optional_models_and_auto_language() {
+        let env = |k: &str| match k {
+            "TINYASR_TINYPAR" => Some("p.tpar".into()),
+            "TINYASR_LID" => Some("lid.bin.gz".into()),
+            _ => None,
+        };
+        let cfg = parse_config_from(&["--lang=auto".into(), "--tinypar=p.gz".into()], env).unwrap();
+        assert_eq!(cfg.tinypar.as_deref(), Some(Path::new("p.gz")));
+        assert_eq!(cfg.lid.as_deref(), Some(Path::new("lid.bin.gz")));
+        assert_eq!(cfg.beam, 4);
+        for arg in ["--lang=auto", "--tinypar=", "--lid="] {
+            assert!(parse_config_from(&[arg.into()], |_| None).is_err());
+        }
+        let langs = ["en".to_owned(), "ru".to_owned(), "uk".to_owned()];
+        assert_eq!(request_lang(None, &langs, "auto", true).unwrap(), "auto");
+        assert_eq!(request_lang(Some("en-US"), &langs, "auto", true).unwrap(), "en");
+        assert!(request_lang(Some("AUTO"), &langs, "ru", false).unwrap_err().contains("--lid"));
+        assert!(request_lang(Some("de"), &langs, "ru", true).unwrap_err().contains("en, ru, uk"));
+    }
+
+    #[test]
+    fn closing_only_changes_the_last_line() {
+        let mut text = "тридцать два.\nЕщё.\n\nКонец...".to_string();
+        assert!(close_ellipsis(&mut text, Ellipsis::Period));
+        assert_eq!(itn::apply(&text, ItnMode::Ru), "32.\nЕщё.\n\nКонец.");
+        assert_eq!(itn::apply("двадцать\nпять\n\nтри", ItnMode::Ru), "20\n5\n\n3");
     }
 
     #[test]

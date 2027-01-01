@@ -21,6 +21,8 @@ use crate::{Models, Word};
 
 /// Frames of silence that end a sentence.
 const LONG: usize = 75;
+/// Retain the same second of lead-in as compress() across an input boundary.
+const LEAD: usize = 25;
 /// Maximum left context frames a subsequent piece may request (4 s).
 const MAX_CTX: usize = (4 * SR / FR) as usize;
 
@@ -299,9 +301,11 @@ impl Transcription<'_> {
         let share = self.m.asr.has_head();
         loop {
             let Some(first) = self.speech_from(self.open0) else {
-                if !self.audio_eof && self.ctx == 0 {
-                    // Discard pure silence behind `open0` so long silent stretches don't grow the buffer.
+                if self.audio_eof {
                     self.open0 = n;
+                } else if self.ctx == 0 {
+                    // VAD can flag the onset several frames into the next push.
+                    self.open0 = self.open0.max(n.saturating_sub(LEAD));
                     self.eou_tried_to = 0;
                     self.eou_cache = None;
                     self.drain_old();
@@ -335,7 +339,8 @@ impl Transcription<'_> {
                             // the turn as a decoding hears it (long silences cut), up to this point of the pause
                             let (mut x, map) = compress(self.audio_slice(self.open0, b), self.vf_slice(self.open0, b), self.open0 as i64);
                             x.truncate(map.len() * FR as usize);
-                            let exact_raw = map.len() == b - self.open0 && x.len() == (b - self.open0) * FR as usize;
+                            let exact_raw = map.len() == b - self.open0
+                                && map.iter().enumerate().all(|(i, &frame)| frame == (self.open0 + i) as i64);
                             let e = self.m.asr.encode_audio(&x, self.lang);
                             let p = e.as_ref().and_then(|(enc, te)| self.m.asr.head_on(enc, *te, self.lang).1);
                             if p.is_some_and(|p| p > 0.5) {

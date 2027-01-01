@@ -186,6 +186,12 @@ impl Models {
         Ok(())
     }
 
+    /// Load a required, uncompressed TPAR4 model. Empty input is an error.
+    pub fn set_tinypar_bytes(&mut self, bytes: &[u8]) -> Result<(), &'static str> {
+        self.para = Some(tinypar::TinyPar::from_bytes(bytes)?);
+        Ok(())
+    }
+
     /// Bind an optional `tinypar` model from a file path. `None` disables paragraphing.
     #[cfg(feature = "std")]
     pub fn set_para_file(&mut self, para: Option<&std::path::Path>) -> Result<(), &'static str> {

@@ -43,6 +43,32 @@ const N_BINS: usize = N_FFT / 2 + 1;
 const MAX_SAMPLES: usize = 30 * SAMPLE_RATE as usize;
 const MAX_POS: usize = MAX_SAMPLES / HOP / 2; // 1500 encoder frames (50 per second)
 
+/// Keep the full speech up to the encoder limit, then sample its start, middle and end.
+/// Offsets are in speech time, so a long silence cannot use up a window.
+fn speech_sample(audio: &[f32], ranges: &[(usize, usize)]) -> Vec<f32> {
+    let total: usize = ranges.iter().map(|(s, e)| e - s).sum();
+    let mut out = Vec::with_capacity(total.min(MAX_SAMPLES));
+    let width = MAX_SAMPLES / 3;
+    let offsets = [0, total.saturating_sub(width) / 2, total.saturating_sub(width)];
+    let (starts, size) = if total <= MAX_SAMPLES { (&offsets[..1], total) } else { (&offsets[..], width) };
+    for &start in starts {
+        let mut pos = 0;
+        for &(s, e) in ranges {
+            let next = pos + (e - s);
+            let lo = start.max(pos);
+            let hi = (start + size).min(next);
+            if lo < hi {
+                out.extend_from_slice(&audio[s + (lo - pos)..s + (hi - pos)]);
+            }
+            pos = next;
+            if pos >= start + size {
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// How the clip is fed to the encoder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -594,10 +620,10 @@ impl Model {
     /// one the user writes: only "uz-Cyrl", not every "uz-..."). A plain code for several languages gives the
     /// one heard ("ku": "ku-Sorani" or "ku-Kurmanji").
     ///
-    /// Only the speech is heard if the model has a VAD ([`Self::set_vad`]), and only its first 30 s: a minute from
-    /// the start of a recording is enough. None: no speech, or no candidate this model knows.
+    /// With VAD, sample up to 30 s of speech across the recording. Without it, hear the first 30 s.
+    /// None: no speech, or no candidate this model knows.
     pub fn detect(&self, audio: &[f32], candidates: &[&str]) -> Option<(String, f32)> {
-        let speech = self.speech(audio);
+        let speech = self.speech_ranges(audio).map(|ranges| speech_sample(audio, &ranges));
         let x = speech.as_deref().unwrap_or(audio);
         if x.is_empty() {
             return None;
@@ -1096,6 +1122,17 @@ fn softmax(x: &mut [f32]) {
 #[cfg(test)]
 mod restrict_tests {
     use super::*;
+
+    #[test]
+    fn sample_in_speech_time() {
+        assert_eq!(speech_sample(&[1., 0., 2., 3.], &[(0, 1), (2, 4)]), [1., 2., 3.]);
+        let n = MAX_SAMPLES / 3;
+        let x: Vec<_> = (0..6 * n).map(|i| i as f32).collect();
+        let y = speech_sample(&x, &[(0, 2 * n), (3 * n, 6 * n)]);
+        assert_eq!(&y[..n], &x[..n]);
+        assert_eq!(&y[n..2 * n], &x[3 * n..4 * n]);
+        assert_eq!(&y[2 * n..], &x[5 * n..]);
+    }
 
     #[test]
     fn kurdish_codes() {

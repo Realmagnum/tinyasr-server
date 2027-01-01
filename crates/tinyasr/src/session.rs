@@ -43,6 +43,8 @@ const SURE: f64 = 1.5;
 pub(crate) const CAP: i64 = 20 * SR;
 /// Silence after the audio of a full pass (the model writes the last word only once it has heard some).
 pub(crate) const TAIL: usize = 12800;
+/// Keep 320 ms of quiet before speech, including after tight sentence cuts.
+const LEAD_MIN: usize = 8;
 
 pub struct Session<'m> {
     m: &'m Models,
@@ -658,12 +660,17 @@ pub(crate) fn compress(fr: &[f32], v: &[bool], a: i64) -> (Vec<f32>, Vec<i64>) {
         }
         i = j;
     }
-    let mut x = Vec::with_capacity(keep.len() * FR as usize + TAIL);
+    // Synthetic frames map to the first real frame. No subtraction or unsigned timestamp wrap.
+    let pad = first.map_or(0, |f| LEAD_MIN.saturating_sub(keep.iter().position(|&k| k >= f).unwrap_or(keep.len())));
+    let mut x = Vec::with_capacity((pad + keep.len()) * FR as usize + TAIL);
+    x.resize(pad * FR as usize, 0.0);
     for &k in &keep {
         x.extend_from_slice(&fr[k * FR as usize..(k + 1) * FR as usize]);
     }
     x.resize(x.len() + TAIL, 0.0);
-    (x, keep.into_iter().map(|k| a + k as i64).collect())
+    let first_frame = a + keep.first().copied().unwrap_or(0) as i64;
+    let map = core::iter::repeat_n(first_frame, pad).chain(keep.into_iter().map(|k| a + k as i64)).collect();
+    (x, map)
 }
 
 /// Index j of the longest gap between word j and j + 1.
@@ -697,6 +704,31 @@ pub(crate) fn close(w: &str, finished: bool, lang: &crate::model::LangInfo) -> S
 mod tests {
     use super::*;
     use crate::model::LangInfo;
+
+    #[test]
+    fn compress_pads_short_lead_without_negative_frames() {
+        let fr = vec![0.0; 20 * FR as usize];
+        let mut v = vec![true; 20];
+        let (x, map) = compress(&fr, &v, 0);
+        assert_eq!(x.len(), (LEAD_MIN + 20) * FR as usize + TAIL);
+        assert_eq!(map.len(), LEAD_MIN + 20);
+        assert!(map[..LEAD_MIN].iter().all(|&f| f == 0));
+        assert_eq!(map[LEAD_MIN], 0);
+        assert_eq!(map[LEAD_MIN + 1], 1);
+        v[..2].fill(false);
+        let (x, map) = compress(&fr, &v, 174);
+        assert_eq!(x.len(), (6 + 20) * FR as usize + TAIL);
+        assert!(map[..6].iter().all(|&f| f == 174));
+        assert_eq!(map[6], 174);
+        assert_eq!(map[8], 176);
+        v[..10].fill(false);
+        let (x, map) = compress(&fr, &v, 100);
+        assert_eq!(x.len(), 20 * FR as usize + TAIL);
+        assert_eq!(map[0], 100);
+        let (x, map) = compress(&fr, &vec![false; 20], 0);
+        assert_eq!(x.len(), 20 * FR as usize + TAIL);
+        assert_eq!(map.len(), 20);
+    }
 
     /// The end-of-turn rules' marks: no mark or a plain full stop is closed ("..." or the full stop); ? ! "..." stay;
     /// Khmer is never closed.

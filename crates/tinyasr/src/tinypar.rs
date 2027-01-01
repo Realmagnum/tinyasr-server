@@ -1001,10 +1001,13 @@ impl TinyPar {
 mod tests {
     use super::*;
 
+    fn test_model() -> Option<Vec<u8>> {
+        std::env::var_os("TINYPAR_MODEL").map(|path| std::fs::read(path).expect("read raw TPAR4 model"))
+    }
+
     #[test]
     fn tpar4_load_and_predict() {
-        let p = "/home/uriel/projects/voice/tinypar_v5_q4g64.tpar";
-        let Ok(bytes) = std::fs::read(p) else { return };
+        let Some(bytes) = test_model() else { return };
         let m = TinyPar::from_bytes(&bytes).expect("load TPAR4");
         assert_eq!(m.lang_id("en"), m.lang_id("en-US"));
         assert_eq!(m.lang_id("zh-Hans"), m.lang_id("zh"));
@@ -1046,7 +1049,7 @@ mod tests {
         bad_sc.resize(bad_sc.len() + 2048, 0);
         assert!(TinyPar::from_bytes(&bad_sc).is_err());
         // Truncated real file
-        if let Ok(bytes) = std::fs::read("/home/uriel/projects/voice/tinypar_v5_q4g64.tpar") {
+        if let Some(bytes) = test_model() {
             assert!(TinyPar::from_bytes(&bytes[..bytes.len() - 10]).is_err());
             assert!(TinyPar::from_bytes(&bytes[..100]).is_err());
         }
@@ -1054,8 +1057,7 @@ mod tests {
 
     #[test]
     fn never_breaks_mid_sentence_across_pieces() {
-        let p = "/home/uriel/projects/voice/tinypar_v5_q4g64.tpar";
-        let Ok(bytes) = std::fs::read(p) else { return };
+        let Some(bytes) = test_model() else { return };
         let m = TinyPar::from_bytes(&bytes).expect("load TPAR4");
         let mk = |s: &str| -> Vec<Word> {
             s.split_whitespace()

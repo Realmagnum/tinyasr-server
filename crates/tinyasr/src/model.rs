@@ -1239,6 +1239,17 @@ impl Lstm {
     }
 }
 
+/// The decoder context before the first token: a zero row, as training pads it (`F.pad`).
+const NO_TOKEN: u32 = u32::MAX;
+
+fn start_context(context: usize) -> Vec<u32> {
+    let mut ctx = vec![NO_TOKEN; context];
+    if context > 0 {
+        ctx[context - 1] = 0;
+    }
+    ctx
+}
+
 /// The decoder's token embeddings (vocabulary x d): f32, or int8 rows with one scale each (as in the file).
 enum Emb {
     F32(Vec<f32>, usize),
@@ -1258,6 +1269,13 @@ impl Emb {
 
     /// Writes the embedding of token `id` into `out[..d]`.
     fn row_into(&self, id: u32, out: &mut [f32]) {
+        if id == NO_TOKEN {
+            let d = match self {
+                Emb::F32(_, d) | Emb::I8 { d, .. } => *d,
+            };
+            out[..d].fill(0.0);
+            return;
+        }
         let id = id as usize;
         match self {
             Emb::F32(v, d) => out[..*d].copy_from_slice(&v[id * d..(id + 1) * d]),
@@ -2499,7 +2517,7 @@ impl Model {
             let mut last = vec![0.0; HEAD_K * d];
             last[(HEAD_K - n) * d..].copy_from_slice(&enc[(te - n) * d..te * d]);
             let ids: Vec<u32> = toks.iter().map(|t| t.id).filter(|&i| i != 12).collect();
-            let mut ctx = vec![0u32; self.context];
+            let mut ctx = start_context(self.context);
             ctx.extend(&ids);
             let mut y = self.decoder_y(&ctx);
             if let Some(l) = &self.lstm {  // hybrid decoder: + the LSTM output after [blank] + the text (eou_head.py)
@@ -2539,7 +2557,7 @@ pub struct Decoding {
 
 impl Decoding {
     fn new(m: &Model, lang: usize) -> Decoding {
-        let ctx = vec![0; m.context];
+        let ctx = start_context(m.context);
         let n = m.lstm.as_ref().map_or(0, |l| l.hidden);
         let (mut h, mut c) = (vec![0.0; n], vec![0.0; n]);
         if let Some(l) = &m.lstm {  // training runs the LSTM over [blank] + labels: the start state has seen blank
@@ -2788,5 +2806,25 @@ mod tests {
         bad.extend_from_slice(&0u32.to_le_bytes()); // tensors
         bad.extend_from_slice(&0u32.to_le_bytes()); // pieces
         assert!(Model::from_bytes(&bad).is_err());
+    }
+
+    #[test]
+    fn start_context_pads_leading_slots_with_zero_embedding() {
+        assert_eq!(start_context(0), Vec::<u32>::new());
+        assert_eq!(start_context(1), vec![0]);
+        assert_eq!(start_context(2), vec![NO_TOKEN, 0]);
+        assert_eq!(start_context(3), vec![NO_TOKEN, NO_TOKEN, 0]);
+
+        let f32_emb = Emb::F32(vec![1.0, 2.0, 3.0, 4.0], 2);
+        let mut out = vec![9.0, 9.0, 9.0];
+        f32_emb.row_into(NO_TOKEN, &mut out);
+        assert_eq!(out, vec![0.0, 0.0, 9.0]);
+        assert_eq!(f32_emb.row(0), vec![1.0, 2.0]);
+
+        let i8_emb = Emb::I8 { q: vec![2, -4, 6, 8], s: vec![0.5, 1.0], d: 2 };
+        let mut out = vec![7.0, 7.0];
+        i8_emb.row_into(NO_TOKEN, &mut out);
+        assert_eq!(out, vec![0.0, 0.0]);
+        assert_eq!(i8_emb.row(0), vec![1.0, -2.0]);
     }
 }

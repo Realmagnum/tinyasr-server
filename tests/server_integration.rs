@@ -142,6 +142,8 @@ fn live_server_http_and_ws_streaming() {
             port: addr.port(),
             model: model_path,
             vad: vad_path,
+            tinypar: None,
+            lid: None,
             threads: 2,
             lang: "ru".into(),
             beam: 4,
@@ -155,6 +157,7 @@ fn live_server_http_and_ws_streaming() {
             final_ellipsis: Ellipsis::Keep,
         },
         models: Mutex::new(models),
+        lid: None,
         langs,
         log: Mutex::new(Logger::open(log_path.clone())),
         started_unix: SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(),
@@ -173,6 +176,16 @@ fn live_server_http_and_ws_streaming() {
     // 1. /health
     let health = http_exchange(addr, format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes());
     assert!(health.starts_with("HTTP/1.1 200") && health.contains("\"status\":\"ok\""), "{health}");
+
+    for (lang, reason) in [("auto", "--lid"), ("zz", "supported languages")] {
+        for route in ["stream", "transcriptions"] {
+            let req = format!(
+                "POST /v1/audio/{route}?language={lang} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: audio/wav\r\nContent-Length: 2\r\nConnection: close\r\n\r\nxx"
+            );
+            let resp = http_exchange(addr, req.as_bytes());
+            assert!(resp.starts_with("HTTP/1.1 400") && resp.contains(reason) && resp.contains("invalid_request_error"), "{resp}");
+        }
+    }
 
     // 2. POST /v1/audio/stream (chunked Transfer-Encoding, 3 x 320ms silence s16le chunks, with hotwords & itn=ru)
     let chunk = vec![0u8; 10_240];
@@ -243,4 +256,36 @@ fn live_server_http_and_ws_streaming() {
     server.unblock();
     handle.join().unwrap();
     let _ = std::fs::remove_file(log_path);
+}
+
+#[test]
+fn optional_models_raw_and_gzip() {
+    use flate2::{Compression, write::GzEncoder};
+    use tinyasr_server::{load_lid, resolve_lang, set_tinypar_path};
+
+    let Some((model, vad)) = find_test_model_and_vad() else { return };
+    let vad = read_model(&vad).unwrap();
+    let mut models = Models::load(tinyasr::Files { asr: &read_model(&model).unwrap(), vad: &vad }).unwrap();
+    assert!(models.set_tinypar_bytes(&[]).is_err());
+    assert!(models.set_tinypar_bytes(b"TPAR4").is_err());
+    for (key, ext) in [("TINYASR_TEST_TINYPAR", "tpar"), ("TINYASR_TEST_LID", "bin")] {
+        let Ok(path) = std::env::var(key) else { continue };
+        let raw = read_model(&PathBuf::from(path)).unwrap();
+        let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+        gz.write_all(&raw).unwrap();
+        for (suffix, data) in [(ext, raw.clone()), ("gz", gz.finish().unwrap())] {
+            let tmp = std::env::temp_dir().join(format!("tinyasr-{}-{ext}.{suffix}", std::process::id()));
+            std::fs::File::create_new(&tmp).unwrap().write_all(&data).unwrap();
+            assert_eq!(read_model(&tmp).unwrap(), raw);
+            if ext == "tpar" {
+                set_tinypar_path(&mut models, &tmp).unwrap();
+            } else {
+                let lid = load_lid(&tmp, &vad, 2).unwrap();
+                assert!(lid.has_vad());
+                let default = models.langs()[0].to_owned();
+                assert_eq!(resolve_lang("auto", &default, &models, Some(&lid), &[0.; 16000]), (default, false));
+            }
+            std::fs::remove_file(tmp).unwrap();
+        }
+    }
 }

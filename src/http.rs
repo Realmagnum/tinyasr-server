@@ -1,5 +1,6 @@
 //! HTTP and WebSocket routing, multipart/form-data, OpenAI-shaped answers, and streaming NDJSON/WS events.
 
+use crate::resolve_lang;
 use std::io::Read;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -199,7 +200,9 @@ fn route(app: &App, request: &mut Request, method: &Method, path: &str) -> Reply
     let id = &app.cfg.model_id;
     let model_json = || format!("{{\"id\":{},\"object\":\"model\",\"created\":{},\"owned_by\":\"local\"}}", json_str(id), app.started_unix);
     match (method, path) {
-        (Method::Get | Method::Head, "/health" | "/healthz" | "/v1/health") => Reply::json(200, format!("{{\"status\":\"ok\",\"model\":{}}}", json_str(id))),
+        (Method::Get | Method::Head, "/health" | "/healthz" | "/v1/health") => Reply::json(200, format!(
+            "{{\"status\":\"ok\",\"model\":{},\"tinypar\":{},\"lid\":{}}}", json_str(id), app.cfg.tinypar.is_some(), app.lid.is_some()
+        )),
         (Method::Get | Method::Head, "/v1/models" | "/models") => Reply::json(200, format!("{{\"object\":\"list\",\"data\":[{}]}}", model_json())),
         (Method::Get | Method::Head, p) if p.strip_prefix("/v1/models/").or_else(|| p.strip_prefix("/models/")) == Some(id.as_str()) => Reply::json(200, model_json()),
         (Method::Get | Method::Head, "/") => Reply::json(
@@ -296,6 +299,20 @@ pub fn parts<'a>(body: &'a [u8], boundary: &str) -> Vec<Part<'a>> {
     out
 }
 
+/// Resolve aliases before accepting a request, including before a socket upgrade.
+pub fn request_lang(asked: Option<&str>, langs: &[String], default: &str, has_lid: bool) -> Result<String, String> {
+    let raw = asked.unwrap_or("").trim();
+    let code = if raw.is_empty() { default } else { raw };
+    if code.eq_ignore_ascii_case("auto") {
+        return if has_lid { Ok("auto".into()) } else { Err("language=auto requires --lid".into()) };
+    }
+    let lang = pick_lang(Some(code), langs, "");
+    if lang.is_empty() {
+        return Err(format!("unsupported language, supported languages: {}", langs.join(", ")));
+    }
+    Ok(lang)
+}
+
 fn resolve_itn(raw: Option<&str>, default: ItnMode) -> Result<ItnMode, String> {
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
         Some(v) => ItnMode::parse(v),
@@ -333,7 +350,7 @@ fn transcriptions(app: &App, request: &mut Request) -> Reply {
             let itn_field = field(&ps, "itn").or_else(|| query_get(&query, "itn").map(str::to_string));
             (
                 data,
-                field(&ps, "language"),
+                field(&ps, "language").or_else(|| query_get(&query, "language").map(str::to_owned)),
                 field(&ps, "prompt").unwrap_or_default(),
                 field(&ps, "response_format").unwrap_or_default(),
                 itn_field,
@@ -357,6 +374,10 @@ fn transcriptions(app: &App, request: &mut Request) -> Reply {
         Err(e) => return Reply::error(400, &e),
     };
 
+    let requested = match request_lang(language.as_deref(), &app.langs, &app.cfg.lang, app.lid.is_some()) {
+        Ok(lang) => lang,
+        Err(e) => return Reply::error(400, &e),
+    };
     // the model first, then the audio: a request that waits holds only its upload, not the decoded samples too
     let waited = Instant::now();
     let models = app.models.lock().unwrap_or_else(|e| e.into_inner());
@@ -370,8 +391,8 @@ fn transcriptions(app: &App, request: &mut Request) -> Reply {
     let seconds = decoded.pcm.len() as f64 / audio::RATE as f64;
 
     let hotwords = parse_hotwords(&prompt, app.cfg.max_hotwords);
-    let lang = pick_lang(language.as_deref(), &app.langs, &app.cfg.lang);
     let t_decode = Instant::now();
+    let (lang, detected) = resolve_lang(&requested, &app.cfg.lang, &models, app.lid.as_ref(), &decoded.pcm);
     let rec = match transcribe(app, &models, &lang, &decoded.pcm, &hotwords, itn_mode) {
         Ok(r) => r,
         Err(e) => return Reply::error(500, &format!("recognition failed: {e}")),
@@ -383,24 +404,11 @@ fn transcriptions(app: &App, request: &mut Request) -> Reply {
     let format = format.to_ascii_lowercase();
     let (content_type, body, shown_format) = match format.as_str() {
         "text" => ("text/plain; charset=utf-8", rec.text.clone(), "text"),
-        "verbose_json" => {
-            let words: Vec<String> = rec
-                .words
-                .iter()
-                .map(|w| format!("{{\"word\":{},\"start\":{:.2},\"end\":{:.2}}}", json_str(&w.text), w.start, w.end))
-                .collect();
-            (
-                "application/json",
-                format!(
-                    "{{\"task\":\"transcribe\",\"language\":{},\"duration\":{:.2},\"text\":{},\"words\":[{}]}}",
-                    json_str(&rec.lang),
-                    seconds,
-                    json_str(&rec.text),
-                    words.join(",")
-                ),
-                "verbose_json",
-            )
-        }
+        "verbose_json" => (
+            "application/json",
+            verbose_json(&rec, seconds, itn_mode, (requested == "auto").then_some(detected)),
+            "verbose_json",
+        ),
         _ => ("application/json", format!("{{\"text\":{}}}", json_str(&rec.text)), "json"),
     };
     Reply {
@@ -419,6 +427,36 @@ fn transcriptions(app: &App, request: &mut Request) -> Reply {
             total.elapsed().as_millis(),
         ),
     }
+}
+
+fn words_json(words: &[Word]) -> String {
+    words.iter()
+        .filter(|w| !w.text.trim().is_empty())
+        .map(|w| format!("{{\"word\":{},\"start\":{},\"end\":{}}}", json_str(&w.text), w.start, w.end))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn verbose_json(rec: &crate::Recognized, seconds: f64, mode: ItnMode, detected: Option<bool>) -> String {
+    // TinyPar inserts whitespace-only words. They delimit segments but have no spoken timestamps.
+    let mut segments = Vec::new();
+    for line in rec.words.split(|w| w.text.trim().is_empty()) {
+        for sentence in line.split_inclusive(|w| {
+            w.text.trim_end_matches(['"', '\'', '”', '’', '\u{bb}', ')', ']']).ends_with(['.', '?', '!', '…', '。', '？', '！'])
+        }) {
+            let (Some(first), Some(last)) = (sentence.first(), sentence.last()) else { continue };
+            let text = itn::apply(&join_words(sentence), mode);
+            segments.push(format!(
+                "{{\"id\":{},\"start\":{},\"end\":{},\"text\":{}}}",
+                segments.len(), first.start, last.end, json_str(&text)
+            ));
+        }
+    }
+    let source = detected.map(|b| format!(",\"language_detected\":{b}")).unwrap_or_default();
+    format!(
+        "{{\"task\":\"transcribe\",\"language\":{}{source},\"duration\":{seconds},\"text\":{},\"words\":[{}],\"segments\":[{}]}}",
+        json_str(&rec.lang), json_str(&rec.text), words_json(&rec.words), segments.join(",")
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -487,11 +525,67 @@ fn parse_stream_params(app: &App, url: &str) -> Result<StreamParams, String> {
         return Err(format!("chunk_ms: must be 40..=5000, got {chunk_ms}"));
     }
     let itn = resolve_itn(query_get(&query, "itn"), app.cfg.itn)?;
-    let lang = pick_lang(query_get(&query, "lang").or_else(|| query_get(&query, "language")), &app.langs, &app.cfg.lang);
+    let lang = request_lang(query_get(&query, "lang").or_else(|| query_get(&query, "language")), &app.langs, &app.cfg.lang, app.lid.is_some())?;
     let hotwords = query_get(&query, "prompt")
         .map(|p| parse_hotwords(p, app.cfg.max_hotwords))
         .unwrap_or_default();
     Ok(StreamParams { lang, format, sample_rate, hotwords, itn, chunk_ms })
+}
+
+/// Explicit languages stream immediately. For auto, hold a bounded prefix and replay it once
+/// into the selected session. A short stream starts and finishes during the same call.
+struct LiveSession<'a> {
+    app: &'a App,
+    models: &'a tinyasr::Models,
+    params: &'a StreamParams,
+    prefix: Vec<f32>,
+    session: Option<Session<'a>>,
+}
+
+impl<'a> LiveSession<'a> {
+    fn new(app: &'a App, models: &'a tinyasr::Models, params: &'a StreamParams) -> Self {
+        Self { app, models, params, prefix: Vec::new(), session: None }
+    }
+
+    fn feed(&mut self, mut pcm: &[f32], finish: bool) -> Result<Vec<Event>, String> {
+        let mut events = Vec::new();
+        if self.session.is_none() {
+            let mut lang = self.params.lang.clone();
+            if lang == "auto" {
+                let limit = 5 * audio::RATE as usize;
+                let take = pcm.len().min(limit - self.prefix.len());
+                self.prefix.extend_from_slice(&pcm[..take]);
+                pcm = &pcm[take..];
+                if self.prefix.len() < limit && !finish {
+                    return Ok(events);
+                }
+                lang = resolve_lang(&lang, &self.app.cfg.lang, self.models, self.app.lid.as_ref(), &self.prefix).0;
+            }
+            let mut session = Session::new(self.models, &lang, Options { beam: self.app.cfg.beam, ..Default::default() })?;
+            if !self.params.hotwords.is_empty() {
+                let phrases: Vec<_> = self.params.hotwords.iter().map(String::as_str).collect();
+                session.set_context_phrases(&phrases, self.app.cfg.hotword_score);
+            }
+            for chunk in self.prefix.chunks(audio::RATE as usize * self.params.chunk_ms / 1000) {
+                events.extend(session.push(chunk));
+            }
+            self.prefix = Vec::new();
+            self.session = Some(session);
+        }
+        if let Some(session) = &mut self.session {
+            if !pcm.is_empty() {
+                events.extend(session.push(pcm));
+            }
+            if finish {
+                events.extend(session.finish());
+            }
+        }
+        Ok(events)
+    }
+
+    fn lang(&self) -> &str {
+        self.session.as_ref().map_or(&self.params.lang, Session::lang)
+    }
 }
 
 struct StreamEmitter {
@@ -504,14 +598,6 @@ struct StreamEmitter {
 impl StreamEmitter {
     fn new(itn: ItnMode, ellipsis: Ellipsis) -> Self {
         Self { committed: Vec::new(), itn, ellipsis, events_emitted: 0 }
-    }
-
-    fn format_words_json(words: &[Word]) -> String {
-        words
-            .iter()
-            .map(|w| format!("{{\"word\":{},\"start\":{:.2},\"end\":{:.2}}}", json_str(&w.text), w.start, w.end))
-            .collect::<Vec<_>>()
-            .join(",")
     }
 
     fn on_events(&mut self, events: Vec<Event>, is_final: bool) -> Vec<String> {
@@ -542,7 +628,7 @@ impl StreamEmitter {
                     let start = words.first().map_or(0.0, |w| w.start);
                     let end = words.last().map_or(0.0, |w| w.end);
                     let text = itn::apply(join_words(&words).trim(), self.itn);
-                    let words_json = Self::format_words_json(&words);
+                    let words_json = words_json(&words);
                     self.committed.extend(words);
                     lines.push(format!(
                         "{{\"type\":\"commit\",\"text\":{},\"start\":{start:.2},\"end\":{end:.2},\"words\":[{words_json}]}}",
@@ -555,12 +641,15 @@ impl StreamEmitter {
                         close_ellipsis(&mut last.text, self.ellipsis);
                     }
                     let text = itn::apply(join_words(&words).trim(), self.itn);
-                    let words_json = Self::format_words_json(&words);
+                    let words_json = words_json(&words);
                     self.committed = words;
                     lines.push(format!("{{\"type\":\"replace\",\"text\":{},\"words\":[{words_json}]}}", json_str(&text)));
                     self.events_emitted += 1;
                 }
-                Event::Eou { .. } => {}
+                Event::Eou { at, p } => {
+                    lines.push(format!("{{\"type\":\"eou\",\"at\":{at},\"p\":{p},\"end_of_turn\":{}}}", p > 0.5));
+                    self.events_emitted += 1;
+                }
             }
         }
         lines
@@ -573,7 +662,7 @@ impl StreamEmitter {
         let rtf = if duration_s > 0.0 { decode_ms / 1000.0 / duration_s } else { 0.0 };
         self.events_emitted += 1;
         format!(
-            "{{\"type\":\"done\",\"text\":{},\"language\":{},\"duration\":{duration_s:.2},\"decode_ms\":{decode_ms:.0},\"rtf\":{rtf:.3}}}",
+            "{{\"type\":\"done\",\"end_of_turn\":true,\"text\":{},\"language\":{},\"duration\":{duration_s:.2},\"decode_ms\":{decode_ms:.0},\"rtf\":{rtf:.3}}}",
             json_str(&final_text),
             json_str(lang),
         )
@@ -611,16 +700,7 @@ fn http_stream(app: &App, request: &mut Request) -> Reply {
     let models = app.models.lock().unwrap_or_else(|e| e.into_inner());
     let wait_ms = waited.elapsed().as_millis();
 
-    let mut session = match Session::new(&models, &params.lang, Options { beam: app.cfg.beam, ..Default::default() }) {
-        Ok(s) => s,
-        Err(e) => return Reply::error(500, &format!("stream init failed: {e}")),
-    };
-    if !params.hotwords.is_empty() {
-        let phrases: Vec<&str> = params.hotwords.iter().map(String::as_str).collect();
-        session.set_context_phrases(&phrases, app.cfg.hotword_score);
-    }
-    let lang = session.lang().to_string();
-
+    let mut session = LiveSession::new(app, &models, &params);
     let bps = params.format.bytes_per_sample();
     let chunk_samples = (params.sample_rate as usize * params.chunk_ms / 1000).max(1);
     let chunk_bytes = chunk_samples * bps;
@@ -648,7 +728,10 @@ fn http_stream(app: &App, request: &mut Request) -> Reply {
                     let pcm = drain_pcm(&mut slice, params.format, params.sample_rate);
                     total_samples_16k += pcm.len();
                     let t0 = Instant::now();
-                    let evs = session.push(&pcm);
+                    let evs = match session.feed(&pcm, false) {
+                        Ok(events) => events,
+                        Err(e) => return Reply::error(500, &e),
+                    };
                     decode_secs += t0.elapsed().as_secs_f64();
                     for line in emitter.on_events(evs, false) {
                         ndjson.push_str(&line);
@@ -666,7 +749,10 @@ fn http_stream(app: &App, request: &mut Request) -> Reply {
         let pcm = drain_pcm(&mut pending, params.format, params.sample_rate);
         total_samples_16k += pcm.len();
         let t0 = Instant::now();
-        let evs = session.push(&pcm);
+        let evs = match session.feed(&pcm, false) {
+            Ok(events) => events,
+            Err(e) => return Reply::error(500, &e),
+        };
         decode_secs += t0.elapsed().as_secs_f64();
         for line in emitter.on_events(evs, false) {
             ndjson.push_str(&line);
@@ -675,8 +761,12 @@ fn http_stream(app: &App, request: &mut Request) -> Reply {
     }
 
     let t0 = Instant::now();
-    let final_evs = session.finish();
+    let final_evs = match session.feed(&[], true) {
+        Ok(events) => events,
+        Err(e) => return Reply::error(500, &e),
+    };
     decode_secs += t0.elapsed().as_secs_f64();
+    let lang = session.lang().to_owned();
     drop(session);
     drop(models);
 
@@ -749,22 +839,7 @@ fn ws_stream(app: &App, request: Request, started: Instant) {
     let models = app.models.lock().unwrap_or_else(|e| e.into_inner());
     let wait_ms = waited.elapsed().as_millis();
 
-    let mut session = match Session::new(&models, &params.lang, Options { beam: app.cfg.beam, ..Default::default() }) {
-        Ok(s) => s,
-        Err(e) => {
-            drop(models);
-            let reply = Reply::error(500, &format!("stream init failed: {e}"));
-            app.log(&format!("GET {path} 500 {} total_ms={}", reply.note, started.elapsed().as_millis()));
-            respond(request, reply);
-            return;
-        }
-    };
-    if !params.hotwords.is_empty() {
-        let phrases: Vec<&str> = params.hotwords.iter().map(String::as_str).collect();
-        session.set_context_phrases(&phrases, app.cfg.hotword_score);
-    }
-    let lang = session.lang().to_string();
-
+    let mut session = LiveSession::new(app, &models, &params);
     let accept = ws::accept_key(&ws_key);
     let resp = Response::new(
         StatusCode(101),
@@ -791,7 +866,10 @@ fn ws_stream(app: &App, request: Request, started: Instant) {
                 }
                 total_samples_16k += pcm.len();
                 let t0 = Instant::now();
-                let evs = session.push(&pcm);
+                let Ok(evs) = session.feed(&pcm, false) else {
+                    let _ = ws::write_close(stream.as_mut(), 1011);
+                    return;
+                };
                 decode_secs += t0.elapsed().as_secs_f64();
                 for line in emitter.on_events(evs, false) {
                     if ws::write_text(stream.as_mut(), &line).is_err() {
@@ -825,7 +903,10 @@ fn ws_stream(app: &App, request: Request, started: Instant) {
 
     if !disconnected {
         let t0 = Instant::now();
-        let final_evs = session.finish();
+        let Ok(final_evs) = session.feed(&[], true) else {
+            let _ = ws::write_close(stream.as_mut(), 1011);
+            return;
+        };
         decode_secs += t0.elapsed().as_secs_f64();
         let duration_s = total_samples_16k as f64 / audio::RATE as f64;
         let decode_ms = decode_secs * 1000.0;
@@ -834,11 +915,12 @@ fn ws_stream(app: &App, request: Request, started: Instant) {
                 break;
             }
         }
-        let done = emitter.done_line(&lang, duration_s, decode_ms);
+        let done = emitter.done_line(session.lang(), duration_s, decode_ms);
         let _ = ws::write_text(stream.as_mut(), &done);
         let _ = ws::write_close(stream.as_mut(), 1000);
     }
 
+    let lang = session.lang().to_owned();
     drop(session);
     drop(models);
     drop(stream);
@@ -929,6 +1011,40 @@ mod tests {
         let pcm = drain_pcm(&mut f32b, PcmFormat::F32Le, 16000);
         assert_eq!(pcm, vec![0.25, -0.75, 0.0]);
         assert!(f32b.is_empty());
+    }
+
+    fn formatted_words() -> Vec<Word> {
+        ["One.", "Two", "\n", "Three", "\n\n", "Four..."].iter().enumerate().map(|(i, text)| Word {
+            text: text.to_string(), start: i as f32, end: i as f32 + 0.125, join: i >= 2,
+        }).collect()
+    }
+
+    #[test]
+    fn verbose_words_and_sentences_exclude_break_markers() {
+        let words = formatted_words();
+        let rec = crate::Recognized { text: join_words(&words), words, lang: "en".into(), ellipsis_closed: false };
+        let json = verbose_json(&rec, 5.5, ItnMode::Off, Some(true));
+        assert!(json.contains(r#""language":"en","language_detected":true,"duration":5.5"#));
+        assert!(json.contains(r#""text":"One. Two\nThree\n\nFour...""#));
+        assert_eq!(json.matches("\"word\":").count(), 4);
+        assert_eq!(json.matches("\"id\":").count(), 4);
+        assert!(json.contains(r#"{"word":"One.","start":0,"end":0.125}"#));
+        assert!(json.contains(r#"{"id":3,"start":5,"end":5.125,"text":"Four..."}"#));
+    }
+
+    #[test]
+    fn replace_rebuilds_text_and_eou_is_a_probe() {
+        let mut em = StreamEmitter::new(ItnMode::Ru, Ellipsis::Strip);
+        let events = em.on_events(vec![
+            Event::Commit(formatted_words()), Event::Eou { at: 1.0, p: 0.5 },
+            Event::Eou { at: 1.2, p: 0.8 }, Event::Replace(formatted_words()),
+        ], true);
+        assert!(events[1].contains("\"end_of_turn\":false"));
+        assert!(events[2].contains("\"end_of_turn\":true"));
+        assert!(events[3].contains("\"type\":\"replace\""));
+        for line in [&events[3], &em.done_line("en", 6.0, 42.0)] {
+            assert!(line.contains(r#""text":"One. Two\nThree\n\nFour""#), "{line}");
+        }
     }
 
     #[test]
