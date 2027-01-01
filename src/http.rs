@@ -416,9 +416,10 @@ fn transcriptions(app: &App, request: &mut Request) -> Reply {
         content_type,
         body: body.into_bytes(),
         note: format!(
-            "audio_s={seconds:.2} decode_ms={decode_ms:.0} rtf={:.3} audio_ms={audio_ms} wait_ms={wait_ms} hotwords={} lang={} itn={} fmt={shown_format} src={} chars={} ellipsis_closed={} req_ms={}",
+            "audio_s={seconds:.2} decode_ms={decode_ms:.0} rtf={:.3} audio_ms={audio_ms} wait_ms={wait_ms} hotwords={} hw_cache={} lang={} itn={} fmt={shown_format} src={} chars={} ellipsis_closed={} req_ms={}",
             if seconds > 0.0 { decode_ms / 1000.0 / seconds } else { 0.0 },
             hotwords.len(),
+            rec.hw_cache,
             rec.lang,
             itn_mode.as_str(),
             decoded.via,
@@ -540,11 +541,12 @@ struct LiveSession<'a> {
     params: &'a StreamParams,
     prefix: Vec<f32>,
     session: Option<Session<'a>>,
+    hw_cache: &'static str,
 }
 
 impl<'a> LiveSession<'a> {
     fn new(app: &'a App, models: &'a tinyasr::Models, params: &'a StreamParams) -> Self {
-        Self { app, models, params, prefix: Vec::new(), session: None }
+        Self { app, models, params, prefix: Vec::new(), session: None, hw_cache: "off" }
     }
 
     fn feed(&mut self, mut pcm: &[f32], finish: bool) -> Result<Vec<Event>, String> {
@@ -562,10 +564,9 @@ impl<'a> LiveSession<'a> {
                 lang = resolve_lang(&lang, &self.app.cfg.lang, self.models, self.app.lid.as_ref(), &self.prefix).0;
             }
             let mut session = Session::new(self.models, &lang, Options { beam: self.app.cfg.beam, ..Default::default() })?;
-            if !self.params.hotwords.is_empty() {
-                let phrases: Vec<_> = self.params.hotwords.iter().map(String::as_str).collect();
-                session.set_context_phrases(&phrases, self.app.cfg.hotword_score);
-            }
+            let (graph, status) = self.app.hotwords.resolve(self.models, session.lang(), self.app.cfg.hotword_score, &self.params.hotwords)?;
+            self.hw_cache = status;
+            session.set_context_graph(graph);
             for chunk in self.prefix.chunks(audio::RATE as usize * self.params.chunk_ms / 1000) {
                 events.extend(session.push(chunk));
             }
@@ -767,6 +768,7 @@ fn http_stream(app: &App, request: &mut Request) -> Reply {
     };
     decode_secs += t0.elapsed().as_secs_f64();
     let lang = session.lang().to_owned();
+    let hw_cache = session.hw_cache;
     drop(session);
     drop(models);
 
@@ -785,7 +787,7 @@ fn http_stream(app: &App, request: &mut Request) -> Reply {
         content_type: "application/x-ndjson",
         body: ndjson.into_bytes(),
         note: format!(
-            "audio_s={duration_s:.2} decode_ms={decode_ms:.0} rtf={:.3} wait_ms={wait_ms} hotwords={} lang={} itn={} events={} req_ms={}",
+            "audio_s={duration_s:.2} decode_ms={decode_ms:.0} rtf={:.3} wait_ms={wait_ms} hotwords={} hw_cache={hw_cache} lang={} itn={} events={} req_ms={}",
             if duration_s > 0.0 { decode_secs / duration_s } else { 0.0 },
             params.hotwords.len(),
             lang,
@@ -921,6 +923,7 @@ fn ws_stream(app: &App, request: Request, started: Instant) {
     }
 
     let lang = session.lang().to_owned();
+    let hw_cache = session.hw_cache;
     drop(session);
     drop(models);
     drop(stream);
@@ -928,7 +931,7 @@ fn ws_stream(app: &App, request: Request, started: Instant) {
     let duration_s = total_samples_16k as f64 / audio::RATE as f64;
     let decode_ms = decode_secs * 1000.0;
     app.log(&format!(
-        "WS {path} 101 audio_s={duration_s:.2} decode_ms={decode_ms:.0} rtf={:.3} wait_ms={wait_ms} hotwords={} lang={} itn={} events={} disconnected={} total_ms={}",
+        "WS {path} 101 audio_s={duration_s:.2} decode_ms={decode_ms:.0} rtf={:.3} wait_ms={wait_ms} hotwords={} hw_cache={hw_cache} lang={} itn={} events={} disconnected={} total_ms={}",
         if duration_s > 0.0 { decode_secs / duration_s } else { 0.0 },
         params.hotwords.len(),
         lang,
@@ -1022,7 +1025,7 @@ mod tests {
     #[test]
     fn verbose_words_and_sentences_exclude_break_markers() {
         let words = formatted_words();
-        let rec = crate::Recognized { text: join_words(&words), words, lang: "en".into(), ellipsis_closed: false };
+        let rec = crate::Recognized { text: join_words(&words), words, lang: "en".into(), ellipsis_closed: false, hw_cache: "off" };
         let json = verbose_json(&rec, 5.5, ItnMode::Off, Some(true));
         assert!(json.contains(r#""language":"en","language_detected":true,"duration":5.5"#));
         assert!(json.contains(r#""text":"One. Two\nThree\n\nFour...""#));

@@ -66,6 +66,7 @@ fn main() {
         cfg,
         lid,
         models: Mutex::new(models),
+        hotwords: Default::default(),
         langs,
         log: Mutex::new(logger),
         started_unix: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),

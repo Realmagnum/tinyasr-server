@@ -285,7 +285,7 @@
      vf: Vec<bool>,   // speech flags per frame from `base_frame` onward (as far as needed; see `heard_to`)
      base_frame: usize,
      total_samples: usize, // total samples pushed so far (excluding final zero-padding)
-@@ -40,6 +65,7 @@
+@@ -40,11 +65,12 @@
      open0: usize,        // global frame where the next piece starts
      ctx: usize,          // frames of left context for it
      eou_tried_to: usize, // global frame up to which EOU was already checked for the current `open0`
@@ -293,6 +293,12 @@
      ended: bool,
      last_end: f64, // end of the last word given out (s)
      para: crate::tinypar::ParaState,
+     pending: alloc::collections::VecDeque<Vec<Word>>, // multi-piece lookahead (~4 pieces) when tinypar is bound
+-    ctx_graph: Option<crate::context::ContextGraph>, // context biasing
++    ctx_graph: Option<crate::SharedContextGraph>, // context biasing
+     eof: bool,
+ }
+
 @@ -57,9 +83,9 @@
      pub fn new(m: &'m Models, lang: &str, beam: usize) -> Result<Transcription<'m>, String> {
          let lang = m.one_lang(lang)?;
@@ -305,7 +311,28 @@
              para: crate::tinypar::ParaState::new(), pending: alloc::collections::VecDeque::new(),
              ctx_graph: None, eof: false,
          })
-@@ -141,6 +167,7 @@
+@@ -79,13 +105,15 @@
+
+     /// Bias beam search toward explicit hotword phrases. Pass empty `phrases` to clear biasing.
+     pub fn set_context_phrases(&mut self, phrases: &[&str], score: f32) {
+-        if phrases.is_empty() {
+-            self.ctx_graph = None;
+-            return;
+-        }
+-        self.ctx_graph = self.m.asr.build_context_phrases(self.lang, phrases, score);
++        self.set_context_graph(self.m.asr.build_context_phrases(self.lang, phrases, score));
+     }
+
++    /// Attach a graph built by [`Models::build_context_graph`] for the same model and language.
++    /// Pass `None` to clear hotword biasing.
++    pub fn set_context_graph(&mut self, graph: Option<crate::SharedContextGraph>) {
++        self.ctx_graph = graph;
++    }
++
+     /// Append a chunk of 16 kHz mono f32 samples. Ignored after [`Self::finish`].
+     pub fn push(&mut self, pcm: &[f32]) {
+         if self.audio_eof || pcm.is_empty() {
+@@ -141,6 +169,7 @@
              if drop_f > 0 {
                  self.audio.drain(..drop_f * FR as usize);
                  self.vf.drain(..drop_f);
@@ -313,7 +340,7 @@
                  self.base_frame += drop_f;
              }
          }
-@@ -155,16 +182,19 @@
+@@ -155,16 +184,19 @@
          let base_samp = self.base_frame * FR as usize;
          for f in self.base_frame + self.vf.len()..to {
              let end = (f + 1) * FR as usize;
@@ -333,7 +360,7 @@
          }
      }
  
-@@ -271,10 +301,13 @@
+@@ -271,10 +303,13 @@
          let share = self.m.asr.has_head();
          loop {
              let Some(first) = self.speech_from(self.open0) else {
@@ -349,7 +376,7 @@
                      self.drain_old();
                  }
                  return None;
-@@ -287,7 +320,12 @@
+@@ -287,7 +322,12 @@
              let mut pre = None; // the frame map and encoder output the head read
              let mut heard = None; // and where its audio stops (s)
              while b < n && b < cap_end && quiet < LONG {
@@ -363,7 +390,7 @@
                  b += 1;
                  // 0.24 s into a pause: has the speaker finished? (the turn so far, <= 30 s; ended at 0.48 s of silence)
                  if quiet == 6 && self.m.asr.has_head() {
-@@ -301,16 +339,34 @@
+@@ -301,16 +341,34 @@
                              // the turn as a decoding hears it (long silences cut), up to this point of the pause
                              let (mut x, map) = compress(self.audio_slice(self.open0, b), self.vf_slice(self.open0, b), self.open0 as i64);
                              x.truncate(map.len() * FR as usize);
@@ -399,10 +426,12 @@
                          };
                          if p.is_some_and(|p| p > 0.5) {
                              b = (b + 6).min(n);
-@@ -332,11 +388,25 @@
+@@ -331,12 +389,26 @@
+             let full = !end && b >= cap_end && (b < n || !self.audio_eof); // cut short: more speech may follow
              let last = !end && self.audio_eof && b >= n; // the audio ends inside the sentence
              let a = self.open0.saturating_sub(self.ctx).max(self.base_frame);
-             let cg = self.ctx_graph.as_ref();
+-            let cg = self.ctx_graph.as_ref();
++            let cg = self.ctx_graph.as_deref();
 +            // Only this piece counts. Left context and future lookahead must not license a rescue.
 +            let speech = self.strong[self.open0 - self.base_frame..b - self.base_frame]
 +                .iter().map(|&v| v as usize).sum::<usize>() >= 4;
@@ -427,7 +456,7 @@
                  }
              };
              let tk: Vec<Token> = if map.is_empty() {
-@@ -363,9 +433,14 @@
+@@ -363,9 +435,14 @@
                      // live, on the turn with at least 0.24 s of silence after it) gives a full stop if the speaker had
                      // finished, "..." if not
                      let from = self.open0.max(b.saturating_sub(750));
@@ -445,7 +474,7 @@
                          w.w = close(&w.w, p > 0.5, &self.m.asr.langs[self.lang]);
                      }
                  }
-@@ -382,6 +457,7 @@
+@@ -382,6 +459,7 @@
                  self.open0 = next;
                  self.ctx = ctx;
                  self.eou_tried_to = 0;
@@ -453,7 +482,7 @@
                  self.drain_old();
                  continue;
              }
-@@ -393,6 +469,7 @@
+@@ -393,6 +471,7 @@
              self.open0 = next;
              self.ctx = ctx;
              self.eou_tried_to = 0;
@@ -461,7 +490,7 @@
              self.drain_old();
              self.ended = ended;
              return Some(out);
-@@ -404,3 +481,25 @@
+@@ -404,3 +483,25 @@
  fn cut(ws: &[W], j: usize) -> usize {
      ((ws[j].te + ws[j + 1].t) / 2.0 / 0.04 + 0.5) as usize
  }
@@ -489,37 +518,58 @@
 +}
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -67,7 +67,7 @@
+@@ -67,7 +67,13 @@
  use alloc::string::String;
  use alloc::vec::Vec;
 
 -pub use context::DEFAULT_CONTEXT_SCORE;
++/// Immutable, reusable hotword automaton for one model and language.
++#[cfg(feature = "std")]
++pub type SharedContextGraph = alloc::sync::Arc<context::ContextGraph>;
++#[cfg(not(feature = "std"))]
++pub type SharedContextGraph = alloc::rc::Rc<context::ContextGraph>;
++
 +pub use context::{DEFAULT_CONTEXT_SCORE, MAX_EXPLICIT_PHRASES};
  pub use file::Transcription;
  pub use session::Session;
  pub use vad::{Vad, VadState};
-@@ -183,6 +183,12 @@
-             Some(bytes) if !bytes.is_empty() => Some(tinypar::TinyPar::from_bytes(bytes)?),
-             _ => None,
-         };
-+        Ok(())
-+    }
-+
-+    /// Load a required, uncompressed TPAR4 model. Empty input is an error.
-+    pub fn set_tinypar_bytes(&mut self, bytes: &[u8]) -> Result<(), &'static str> {
-+        self.para = Some(tinypar::TinyPar::from_bytes(bytes)?);
+@@ -186,6 +192,12 @@
          Ok(())
      }
 
++    /// Load a required, uncompressed TPAR4 model. Empty input is an error.
++    pub fn set_tinypar_bytes(&mut self, bytes: &[u8]) -> Result<(), &'static str> {
++        self.para = Some(tinypar::TinyPar::from_bytes(bytes)?);
++        Ok(())
++    }
++
+     /// Bind an optional `tinypar` model from a file path. `None` disables paragraphing.
+     #[cfg(feature = "std")]
+     pub fn set_para_file(&mut self, para: Option<&std::path::Path>) -> Result<(), &'static str> {
+@@ -241,6 +253,13 @@
+         &self.asr.langs[k].code
+     }
+
++    /// Compile explicit phrases once for use with this model and language in file or live decoding.
++    /// Returns `None` for an empty list or if no phrase can be encoded. A nonpositive or nonfinite
++    /// score selects [`DEFAULT_CONTEXT_SCORE`], as in [`Session::set_context_phrases`].
++    pub fn build_context_graph(&self, lang: &str, phrases: &[&str], score: f32) -> Result<Option<SharedContextGraph>, String> {
++        Ok(self.asr.build_context_phrases(self.one_lang(lang)?, phrases, score))
++    }
++
+     /// Streaming chunk of the recognizer (ms).
+     pub fn chunk_ms(&self) -> u32 {
+         (self.asr.chunk * 20) as u32
 --- a/src/model.rs
 +++ b/src/model.rs
-@@ -1239,6 +1239,17 @@
+@@ -1238,7 +1238,18 @@
+         });
      }
  }
-
++
 +/// The decoder context before the first token: a zero row, as training pads it (`F.pad`).
 +const NO_TOKEN: u32 = u32::MAX;
-+
+
 +fn start_context(context: usize) -> Vec<u32> {
 +    let mut ctx = vec![NO_TOKEN; context];
 +    if context > 0 {
@@ -554,7 +604,30 @@
  }
  
  struct DecConv2 {
-@@ -2217,6 +2235,7 @@
+@@ -2122,15 +2140,18 @@
+     }
+
+     /// Build a per-language context biasing graph from raw prioritized text sources `(text, weight)`.
+-    pub fn build_context(&self, lang: usize, sources: &[(&str, f32)], score: f32) -> Option<crate::context::ContextGraph> {
++    pub fn build_context(&self, lang: usize, sources: &[(&str, f32)], score: f32) -> Option<crate::SharedContextGraph> {
+         let (_, ids) = self.joiner.out.get(lang)?;
+-        crate::context::ContextGraph::from_sources(&self.pieces, ids, sources, score)
++        crate::context::ContextGraph::from_sources(&self.pieces, ids, sources, score).map(crate::SharedContextGraph::new)
+     }
+
+     /// Build a per-language context biasing graph from explicit hotword phrases.
+-    pub fn build_context_phrases(&self, lang: usize, phrases: &[&str], score: f32) -> Option<crate::context::ContextGraph> {
++    pub fn build_context_phrases(&self, lang: usize, phrases: &[&str], score: f32) -> Option<crate::SharedContextGraph> {
++        if phrases.is_empty() {
++            return None;
++        }
+         let (_, ids) = self.joiner.out.get(lang)?;
+-        crate::context::ContextGraph::from_phrases(&self.pieces, ids, phrases, score)
++        crate::context::ContextGraph::from_phrases(&self.pieces, ids, phrases, score).map(crate::SharedContextGraph::new)
+     }
+
+     /// modified_beam_search (icefall beam_search.py): per frame, every hypothesis is extended by its log-softmax over the
+@@ -2217,6 +2238,7 @@
          lang: usize,
          beam: usize,
          ctx: Option<&crate::context::ContextGraph>,
@@ -562,7 +635,7 @@
      ) -> Vec<Token> {
          let ep = self.joiner.enc.apply(enc, t);
          let mut ihc = IhCache::default();
-@@ -2350,7 +2369,32 @@
+@@ -2350,7 +2372,32 @@
                  h.logp += cg.finalize(h.ctx);
              }
          }
@@ -596,7 +669,7 @@
      }
  
      fn start_beam(&self, lang: usize) -> Vec<Hyp> {
-@@ -2407,9 +2451,9 @@
+@@ -2407,9 +2454,9 @@
      /// this thread alone (the encoder still on all): its steps are small, and the other threads sleep through it
      /// instead of spinning between them (live re-decodes on a phone: ~10% fewer cycles, words ~7 ms later). The same
      /// results either way.
@@ -608,7 +681,7 @@
              None => Vec::new(),
          }
      }
-@@ -2425,11 +2469,11 @@
+@@ -2425,11 +2472,11 @@
      }
  
      /// The decoding of an encoder output (`te` frames): beam search, or greedy for `beam` 1.
@@ -622,7 +695,7 @@
                  }
                  let mut hyps = self.start_beam(lang);
                  self.beam_rnnt(enc, te, lang, &mut hyps, 0, beam, ctx);
-@@ -2473,7 +2517,7 @@
+@@ -2473,7 +2520,7 @@
              let mut last = vec![0.0; HEAD_K * d];
              last[(HEAD_K - n) * d..].copy_from_slice(&enc[(te - n) * d..te * d]);
              let ids: Vec<u32> = toks.iter().map(|t| t.id).filter(|&i| i != 12).collect();
@@ -631,7 +704,7 @@
              ctx.extend(&ids);
              let mut y = self.decoder_y(&ctx);
              if let Some(l) = &self.lstm {  // hybrid decoder: + the LSTM output after [blank] + the text (eou_head.py)
-@@ -2513,7 +2557,7 @@
+@@ -2513,7 +2560,7 @@
 
  impl Decoding {
      fn new(m: &Model, lang: usize) -> Decoding {
@@ -640,7 +713,7 @@
          let n = m.lstm.as_ref().map_or(0, |l| l.hidden);
          let (mut h, mut c) = (vec![0.0; n], vec![0.0; n]);
          if let Some(l) = &m.lstm {  // training runs the LSTM over [blank] + labels: the start state has seen blank
-@@ -2762,5 +2806,25 @@
+@@ -2762,5 +2809,25 @@
          bad.extend_from_slice(&0u32.to_le_bytes()); // tensors
          bad.extend_from_slice(&0u32.to_le_bytes()); // pieces
          assert!(Model::from_bytes(&bad).is_err());
@@ -685,6 +758,15 @@
      vf: Vec<bool>,     // their voiced flags
      last_end: f64,     // end of the last committed word (s)
      aud0: i64,         // sample of aud[0]
+@@ -87,7 +90,7 @@
+     prev_ends: Vec<(f64, String)>, // and the one before it
+     last_frozen: Vec<(f64, String)>, // last few frozen words (end s, norm) to dedup late stream tail after freeze
+     committed: Vec<Vec<Word>>, // kept only when tinypar is set, to format with full context at finish()
+-    ctx_graph: Option<crate::context::ContextGraph>, // context biasing for full-context re-decodes
++    ctx_graph: Option<crate::SharedContextGraph>, // context biasing for full-context re-decodes
+ }
+
+ impl<'m> Session<'m> {
 @@ -107,6 +110,7 @@
              pending: Vec::new(),
              aud: Vec::new(),
@@ -693,7 +775,26 @@
              last_end: 0.0,
              aud0: 0,
              pos: 0,
-@@ -269,6 +273,7 @@
+@@ -155,11 +159,13 @@
+
+     /// Bias full-context re-decodes toward explicit hotword phrases. Pass empty `phrases` to clear.
+     pub fn set_context_phrases(&mut self, phrases: &[&str], score: f32) {
+-        if phrases.is_empty() {
+-            self.ctx_graph = None;
+-            return;
+-        }
+-        self.ctx_graph = self.m.asr.build_context_phrases(self.lang, phrases, score);
++        self.set_context_graph(self.m.asr.build_context_phrases(self.lang, phrases, score));
++    }
++
++    /// Attach a graph built by [`Models::build_context_graph`] for the same model and language.
++    /// Pass `None` to clear hotword biasing.
++    pub fn set_context_graph(&mut self, graph: Option<crate::SharedContextGraph>) {
++        self.ctx_graph = graph;
+     }
+
+     /// The session's language: the model's own code for the one given.
+@@ -269,6 +275,7 @@
          let k = k.min(self.aud.len() / FR as usize);
          self.aud.drain(..k * FR as usize);
          self.vf.drain(..k.min(self.vf.len()));
@@ -701,7 +802,7 @@
          self.aud0 += k as i64 * FR;
          // stream tokens before that too, up to a word start (the words after it come out the same)
          let first = |t: &Token| t.frame as i64 * FR >= keep;
-@@ -363,7 +368,10 @@
+@@ -363,7 +370,10 @@
          // the search on this thread: other threads sleep through its small steps (fewer cycles, a few ms later);
          // in low_cpu mode, mid-sentence live refreshes use greedy (beam 1), while sentence-end / finish use opt.beam
          let beam = if self.opt.low_cpu && !final_pass { 1 } else { self.opt.beam };
@@ -709,11 +810,11 @@
 +        let start = ((self.open0 - self.aud0).max(0) / FR) as usize;
 +        let end = ((self.pos - self.aud0).max(0) / FR) as usize;
 +        let speech = self.strong.iter().take(end).skip(start).map(|&v| v as usize).sum::<usize>() >= 4;
-+        let tk = self.m.asr.full(&x, self.lang, beam, true, self.ctx_graph.as_ref(), speech);
++        let tk = self.m.asr.full(&x, self.lang, beam, true, self.ctx_graph.as_deref(), speech);
          let secs = match (t0, self.now()) {
              (Some(a), Some(b)) => b - a,
              _ => x.len() as f64 / SR as f64 * self.opt.decode_rtf as f64,
-@@ -539,9 +547,11 @@
+@@ -539,9 +549,11 @@
          // Silero, 32 ms chunks; speech from p > vad_on until p <= vad_off
          let (vad_on, vad_off) = (self.m.asr.vad_on, self.m.asr.vad_off);
          self.vbuf.extend_from_slice(&f);
@@ -725,7 +826,7 @@
              self.v_on = p > vad_on || (self.v_on && p > vad_off);
          }
          let voiced = self.v_on;
-@@ -600,6 +610,7 @@
+@@ -600,6 +612,7 @@
          }
          self.quiet = if voiced { 0 } else { self.quiet + 1 };
          self.vf.push(voiced);
@@ -733,7 +834,7 @@
          if voiced {
              self.full_dirty = true;
          }
-@@ -649,12 +660,17 @@
+@@ -649,12 +662,17 @@
          }
          i = j;
      }
@@ -753,7 +854,7 @@
  }
 
  /// Index j of the longest gap between word j and j + 1.
-@@ -689,6 +705,31 @@
+@@ -689,6 +707,31 @@
      use super::*;
      use crate::model::LangInfo;
 

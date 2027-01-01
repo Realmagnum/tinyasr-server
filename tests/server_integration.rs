@@ -108,7 +108,8 @@ fn find_test_model_and_vad() -> Option<(PathBuf, PathBuf)> {
 
 fn http_exchange(addr: std::net::SocketAddr, raw_request: &[u8]) -> String {
     let mut tcp = TcpStream::connect(addr).unwrap();
-    tcp.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    // A few seconds of speech can take longer than real time in debug builds.
+    tcp.set_read_timeout(Some(Duration::from_secs(if cfg!(debug_assertions) { 120 } else { 15 }))).unwrap();
     tcp.write_all(raw_request).unwrap();
     tcp.flush().unwrap();
     let mut resp = String::new();
@@ -117,7 +118,8 @@ fn http_exchange(addr: std::net::SocketAddr, raw_request: &[u8]) -> String {
 }
 
 /// Full server integration test covering /health, /v1/audio/stream (HTTP chunked + WebSocket),
-/// raised --max-hotwords (2500), and clean teardown on abrupt client disconnect.
+/// cross-protocol hotword reuse, and clean teardown on abrupt client disconnect.
+/// Set TINYASR_TEST_WAV to a short 16 kHz speech clip to compare cold and cached text.
 /// Runs automatically when TINYASR_TEST_MODEL & TINYASR_TEST_VAD (or models/*) are present.
 #[test]
 fn live_server_http_and_ws_streaming() {
@@ -131,6 +133,20 @@ fn live_server_http_and_ws_streaming() {
     let mut models = Models::load(tinyasr::Files { asr: &asr, vad: &vad }).unwrap();
     models.set_threads(2);
     let langs: Vec<String> = models.langs().iter().map(|l| l.to_string()).collect();
+
+    let phrases = ["DeepSeek", "PyTorch"];
+    let graph = models.build_context_graph("ru", &phrases, 1.3).unwrap().unwrap();
+    assert!(models.build_context_graph("ru", &[], 1.3).unwrap().is_none());
+    assert!(models.build_context_graph("zz", &phrases, 1.3).is_err());
+    let mut file = tinyasr::Transcription::new(&models, "ru", 4).unwrap();
+    let mut stream = tinyasr::Session::new(&models, "ru", Default::default()).unwrap();
+    file.set_context_graph(Some(graph.clone()));
+    stream.set_context_graph(Some(graph.clone()));
+    assert_eq!(Arc::strong_count(&graph), 3);
+    file.set_context_phrases(&[], 1.3);
+    stream.set_context_graph(None);
+    assert_eq!(Arc::strong_count(&graph), 1);
+    drop((file, stream));
 
     let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
     let addr = server.server_addr().to_ip().unwrap();
@@ -157,6 +173,7 @@ fn live_server_http_and_ws_streaming() {
             final_ellipsis: Ellipsis::Keep,
         },
         models: Mutex::new(models),
+        hotwords: Default::default(),
         lid: None,
         langs,
         log: Mutex::new(Logger::open(log_path.clone())),
@@ -205,6 +222,38 @@ fn live_server_http_and_ws_streaming() {
     assert!(ndjson_resp.contains("\"type\":\"done\""), "{ndjson_resp}");
     assert!(ndjson_resp.contains("\"duration\":0.96"), "{ndjson_resp}");
 
+    let mut expected = vec!["miss"];
+    if let Some(path) = std::env::var_os("TINYASR_TEST_WAV") {
+        let wav = std::fs::read(path).unwrap();
+        let (pcm, rate) = tinyasr_server::audio::parse_wav(&wav).unwrap();
+        assert_eq!(rate, 16000);
+        let samples: Vec<u8> = pcm.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let post = |path: &str, data: &[u8]| {
+            let mut request = format!(
+                "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                data.len()
+            ).into_bytes();
+            request.extend_from_slice(data);
+            let response = http_exchange(addr, &request);
+            assert!(response.starts_with("HTTP/1.1 200"));
+            response.split_once("\r\n\r\n").unwrap().1.to_owned()
+        };
+        let cold = post("/v1/audio/transcriptions?prompt=Kubernetes,PyTorch", &wav);
+        let hot = post("/audio/transcriptions?prompt=+%22Kubernetes%22%3B++PyTorch+", &wav);
+        assert_eq!(cold, hot);
+        assert!(!cold.contains(r#""text":"""#));
+        let live = || {
+            let body = post("/v1/audio/stream?format=pcm_f32le&prompt=GitHub,PyTorch", &samples);
+            let done = body.lines().find(|line| line.contains(r#""type":"done""#)).unwrap();
+            assert!(!done.contains(r#""text":"""#));
+            done.split_once(r#","decode_ms":"#).unwrap().0.to_owned()
+        };
+        let cold_stream = live();
+        assert_eq!(cold_stream, live());
+        post("/audio/transcriptions", &wav);
+        expected.extend(["miss", "hit", "miss", "hit", "off"]);
+    }
+
     // 3. Abrupt WebSocket client disconnect must release server slot and model lock cleanly.
     {
         let mut tcp = TcpStream::connect(addr).unwrap();
@@ -227,7 +276,7 @@ fn live_server_http_and_ws_streaming() {
         tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         write!(
             tcp,
-            "GET /v1/audio/stream?lang=ru&format=pcm_f32le&sample_rate=16000&itn=ru HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            "GET /v1/audio/stream?lang=ru&format=pcm_f32le&sample_rate=16000&itn=ru&prompt=DeepSeek,PyTorch HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
         )
         .unwrap();
         tcp.flush().unwrap();
@@ -255,6 +304,13 @@ fn live_server_http_and_ws_streaming() {
 
     server.unblock();
     handle.join().unwrap();
+    let log = std::fs::read_to_string(&log_path).unwrap();
+    assert!(!log.contains("DeepSeek") && !log.contains("PyTorch") && !log.contains("Kubernetes"));
+    // An abrupt socket may close before the session starts. The clean socket reuses the first HTTP graph.
+    let statuses: Vec<_> = log.lines().filter(|s| !s.contains("disconnected=1"))
+        .flat_map(str::split_whitespace).filter_map(|s| s.strip_prefix("hw_cache=")).collect();
+    expected.push("hit");
+    assert_eq!(statuses, expected);
     let _ = std::fs::remove_file(log_path);
 }
 

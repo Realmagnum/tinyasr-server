@@ -10,10 +10,12 @@
 //!   GET  /v1/audio/stream           -> RFC 6455 WebSocket full-duplex PCM streaming
 
 pub mod audio;
+mod hotwords;
 pub mod http;
 pub mod itn;
 pub mod ws;
 
+pub use hotwords::HotwordCache;
 pub use http::request_lang;
 
 use std::collections::HashMap;
@@ -269,6 +271,7 @@ pub fn utc_now() -> String {
 pub struct App {
     pub cfg: Config,
     pub models: Mutex<Models>,
+    pub hotwords: HotwordCache,
     pub lid: Option<tinyasr::lid::Model>,
     pub langs: Vec<String>,
     pub log: Mutex<Logger>,
@@ -407,17 +410,16 @@ pub struct Recognized {
     pub lang: String,
     /// The engine's closing "..." was replaced ([`Ellipsis`]).
     pub ellipsis_closed: bool,
+    pub hw_cache: &'static str,
 }
 
 /// One whole-clip recognition on the hot model. The caller holds the lock on `models`: requests are recognized one at
 /// a time (the model's thread pool is shared).
 pub fn transcribe(app: &App, models: &Models, lang: &str, pcm: &[f32], hotwords: &[String], itn_mode: ItnMode) -> Result<Recognized, String> {
     let mut t = Transcription::new(models, lang, app.cfg.beam)?;
-    if !hotwords.is_empty() {
-        let phrases: Vec<&str> = hotwords.iter().map(String::as_str).collect();
-        t.set_context_phrases(&phrases, app.cfg.hotword_score);
-    }
     let lang = t.lang().to_string();
+    let (graph, hw_cache) = app.hotwords.resolve(models, &lang, app.cfg.hotword_score, hotwords)?;
+    t.set_context_graph(graph);
     let mut words = Vec::new();
     // Fed in 30 s pieces, taking the words out as they come: the engine then keeps only a sliding window of a long
     // recording instead of a second copy of all of it (a dictation clip is one piece either way).
@@ -438,7 +440,7 @@ pub fn transcribe(app: &App, models: &Models, lang: &str, pcm: &[f32], hotwords:
         close_ellipsis(&mut last.text, app.cfg.final_ellipsis);
     }
     let text = itn::apply(&text, itn_mode);
-    Ok(Recognized { text, words, lang, ellipsis_closed })
+    Ok(Recognized { text, words, lang, ellipsis_closed, hw_cache })
 }
 
 #[cfg(test)]

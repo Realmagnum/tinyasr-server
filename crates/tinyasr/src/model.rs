@@ -2140,15 +2140,18 @@ impl Model {
     }
 
     /// Build a per-language context biasing graph from raw prioritized text sources `(text, weight)`.
-    pub fn build_context(&self, lang: usize, sources: &[(&str, f32)], score: f32) -> Option<crate::context::ContextGraph> {
+    pub fn build_context(&self, lang: usize, sources: &[(&str, f32)], score: f32) -> Option<crate::SharedContextGraph> {
         let (_, ids) = self.joiner.out.get(lang)?;
-        crate::context::ContextGraph::from_sources(&self.pieces, ids, sources, score)
+        crate::context::ContextGraph::from_sources(&self.pieces, ids, sources, score).map(crate::SharedContextGraph::new)
     }
 
     /// Build a per-language context biasing graph from explicit hotword phrases.
-    pub fn build_context_phrases(&self, lang: usize, phrases: &[&str], score: f32) -> Option<crate::context::ContextGraph> {
+    pub fn build_context_phrases(&self, lang: usize, phrases: &[&str], score: f32) -> Option<crate::SharedContextGraph> {
+        if phrases.is_empty() {
+            return None;
+        }
         let (_, ids) = self.joiner.out.get(lang)?;
-        crate::context::ContextGraph::from_phrases(&self.pieces, ids, phrases, score)
+        crate::context::ContextGraph::from_phrases(&self.pieces, ids, phrases, score).map(crate::SharedContextGraph::new)
     }
 
     /// modified_beam_search (icefall beam_search.py): per frame, every hypothesis is extended by its log-softmax over the

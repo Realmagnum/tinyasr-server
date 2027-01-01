@@ -67,6 +67,12 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+/// Immutable, reusable hotword automaton for one model and language.
+#[cfg(feature = "std")]
+pub type SharedContextGraph = alloc::sync::Arc<context::ContextGraph>;
+#[cfg(not(feature = "std"))]
+pub type SharedContextGraph = alloc::rc::Rc<context::ContextGraph>;
+
 pub use context::{DEFAULT_CONTEXT_SCORE, MAX_EXPLICIT_PHRASES};
 pub use file::Transcription;
 pub use session::Session;
@@ -245,6 +251,13 @@ impl Models {
     /// The code of the model's `k`-th language.
     fn code(&self, k: usize) -> &str {
         &self.asr.langs[k].code
+    }
+
+    /// Compile explicit phrases once for use with this model and language in file or live decoding.
+    /// Returns `None` for an empty list or if no phrase can be encoded. A nonpositive or nonfinite
+    /// score selects [`DEFAULT_CONTEXT_SCORE`], as in [`Session::set_context_phrases`].
+    pub fn build_context_graph(&self, lang: &str, phrases: &[&str], score: f32) -> Result<Option<SharedContextGraph>, String> {
+        Ok(self.asr.build_context_phrases(self.one_lang(lang)?, phrases, score))
     }
 
     /// Streaming chunk of the recognizer (ms).
