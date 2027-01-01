@@ -125,6 +125,26 @@ pub struct Word {
     pub start: f32,
     pub end: f32,
     pub join: bool,
+    /// The model's log-probabilities (natural log) for the word's tokens. Zero when the word did not come from the
+    /// recognizer (TinyPar's breaks).
+    pub lp: Lp,
+}
+
+/// The model's confidence in one word, from its tokens' log-probabilities (natural log). The context (hotword) bonus
+/// is not part of them: it is added to the hypothesis score only, so a word that the bonus made win keeps the
+/// probability the model itself gave it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Lp {
+    /// Mean over all tokens of the word, punctuation included.
+    pub mean: f32,
+    /// The least probable token of the word.
+    pub min: f32,
+    /// The last token.
+    pub last: f32,
+    /// Mean over the tokens with a letter or a digit.
+    pub alpha: f32,
+    /// Tokens in the word.
+    pub n: u32,
 }
 
 /// What recognition reports, in order.

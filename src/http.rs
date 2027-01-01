@@ -433,7 +433,7 @@ fn transcriptions(app: &App, request: &mut Request) -> Reply {
 fn words_json(words: &[Word]) -> String {
     words.iter()
         .filter(|w| !w.text.trim().is_empty())
-        .map(|w| format!("{{\"word\":{},\"start\":{},\"end\":{}}}", json_str(&w.text), w.start, w.end))
+        .map(|w| format!("{{\"word\":{},\"start\":{},\"end\":{},\"lp_mean\":{},\"lp_min\":{},\"lp_last\":{},\"lp_alpha\":{},\"lp_n\":{}}}", json_str(&w.text), w.start, w.end, w.lp.mean, w.lp.min, w.lp.last, w.lp.alpha, w.lp.n))
         .collect::<Vec<_>>()
         .join(",")
 }
@@ -1018,7 +1018,7 @@ mod tests {
 
     fn formatted_words() -> Vec<Word> {
         ["One.", "Two", "\n", "Three", "\n\n", "Four..."].iter().enumerate().map(|(i, text)| Word {
-            text: text.to_string(), start: i as f32, end: i as f32 + 0.125, join: i >= 2,
+            text: text.to_string(), start: i as f32, end: i as f32 + 0.125, join: i >= 2, lp: Default::default(),
         }).collect()
     }
 
@@ -1031,7 +1031,7 @@ mod tests {
         assert!(json.contains(r#""text":"One. Two\nThree\n\nFour...""#));
         assert_eq!(json.matches("\"word\":").count(), 4);
         assert_eq!(json.matches("\"id\":").count(), 4);
-        assert!(json.contains(r#"{"word":"One.","start":0,"end":0.125}"#));
+        assert!(json.contains(r#"{"word":"One.","start":0,"end":0.125,"lp_mean":0,"lp_min":0,"lp_last":0,"lp_alpha":0,"lp_n":0}"#));
         assert!(json.contains(r#"{"id":3,"start":5,"end":5.125,"text":"Four..."}"#));
     }
 
@@ -1052,7 +1052,7 @@ mod tests {
 
     #[test]
     fn stream_emitter_applies_itn_and_ellipsis() {
-        let w = |text: &str, start: f32, end: f32| Word { text: text.into(), start, end, join: false };
+        let w = |text: &str, start: f32, end: f32| Word { text: text.into(), start, end, join: false, lp: Default::default() };
         let mut em = StreamEmitter::new(ItnMode::Ru, Ellipsis::Period);
 
         let partial = em.on_events(
